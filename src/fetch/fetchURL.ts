@@ -25,6 +25,9 @@ import {
 export { CloudflareError, HttpError } from './errors';
 
 const MAX_ATTEMPTS = 3;
+const SITEMAP_ATTEMPTS = 5;
+const SITEMAP_FETCH_BUDGET_MS = 8 * 60_000;
+const MAX_SITEMAP_RETRY_DELAY_MS = 60_000;
 
 export type FetchResponse = {
   data: unknown;
@@ -179,7 +182,9 @@ async function fetchBrowserResponse(
 async function fetchURLInner(
   url: string,
   budget: FetchBudget,
+  sitemap: boolean,
 ): Promise<FetchResponse> {
+  const maxAttempts = sitemap ? SITEMAP_ATTEMPTS : MAX_ATTEMPTS;
   if (lastFetchCompletedAt !== null) {
     const delay = Math.max(
       0,
@@ -188,7 +193,7 @@ async function fetchURLInner(
     if (delay > 0) await budget.sleep(delay);
   }
 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     budget.timeout();
     let httpResponse: ChallengeResponse | undefined;
     let transport: 'http' | 'browser' = useBrowserFetch ? 'browser' : 'http';
@@ -214,8 +219,9 @@ async function fetchURLInner(
         cfMitigated: response.headers.get('cf-mitigated') || '',
       };
       if (challengeEvidence(httpResponse)) {
+        if (sitemap) throw new CloudflareError();
         console.log(
-          `Cloudflare challenge (attempt ${attempt + 1}/${MAX_ATTEMPTS})`,
+          `Cloudflare challenge (attempt ${attempt + 1}/${maxAttempts})`,
         );
         transport = 'browser';
         if (await solveCloudflare(budget)) {
@@ -246,19 +252,27 @@ async function fetchURLInner(
           ? challengeEvidence(httpResponse) ?? undefined
           : undefined,
       );
-      if (!isTransientFetchError(error) || attempt + 1 >= MAX_ATTEMPTS)
+      if (
+        (sitemap &&
+          (error instanceof CloudflareError ||
+            (error instanceof HttpError && error.status === 429))) ||
+        !isTransientFetchError(error) ||
+        attempt + 1 >= maxAttempts
+      ) {
         throw error;
+      }
       const baseMs =
         error instanceof HttpError && error.status === 429
           ? 20_000
           : 5000 * 3 ** attempt;
       // Positive jitter never undercuts a challenge's cooldown hint.
+      const jitteredMs = Math.round(baseMs * (1 + Math.random() * 0.2));
       const delayMs = Math.max(
-        Math.round(baseMs * (1 + Math.random() * 0.2)),
+        sitemap ? Math.min(jitteredMs, MAX_SITEMAP_RETRY_DELAY_MS) : jitteredMs,
         error instanceof CloudflareError ? error.retryAfterMs : 0,
       );
       console.log(
-        `Fetch retry category=${fetchErrorCategory(error)} attempt=${attempt + 1}/${MAX_ATTEMPTS} delayMs=${delayMs} diagnostic=${JSON.stringify(fetchDiagnostic(error))}`,
+        `Fetch retry category=${fetchErrorCategory(error)} attempt=${attempt + 1}/${maxAttempts} delayMs=${delayMs} diagnostic=${JSON.stringify(fetchDiagnostic(error))}`,
       );
       if (
         !useBrowserFetch &&
@@ -273,14 +287,36 @@ async function fetchURLInner(
   throw new Error('Fetch attempts exhausted');
 }
 
-export async function fetchURL(
+export function fetchURL(
   url: string,
   budget?: FetchBudget,
 ): Promise<FetchResponse> {
+  return fetchQueued(url, () => budget ?? new FetchBudget(), false);
+}
+
+export function fetchSitemapURL(
+  url: string,
+  signal?: AbortSignal,
+): Promise<FetchResponse> {
+  return fetchQueued(
+    url,
+    () => new FetchBudget(SITEMAP_FETCH_BUDGET_MS, signal),
+    true,
+    signal,
+  );
+}
+
+function fetchQueued(
+  url: string,
+  createBudget: () => FetchBudget,
+  sitemap: boolean,
+  signal?: AbortSignal,
+): Promise<FetchResponse> {
   return serialized(async () => {
     try {
-      return await fetchURLInner(url, budget ?? new FetchBudget());
+      return await fetchURLInner(url, createBudget(), sitemap);
     } catch (error) {
+      signal?.throwIfAborted();
       recordFetchDiagnostic(error, url, useBrowserFetch ? 'browser' : 'http');
       console.error(
         `Fetch failed category=${fetchErrorCategory(error)} diagnostic=${JSON.stringify(fetchDiagnostic(error))}`,
