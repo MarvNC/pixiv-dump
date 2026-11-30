@@ -609,18 +609,56 @@ test('sitemap stops on confirmed challenge without handoff or retry', async () =
   expect(fetchWithBrowser).not.toHaveBeenCalled();
 });
 
-test('sitemap does not retry a rate limit', async () => {
-  fixture.fetch.mockResolvedValue({
+function rateLimitResponse(retryAfter?: string) {
+  return {
     status: 429,
     text: async () => 'Too many requests',
-    headers: new Headers({ 'retry-after': '3600' }),
-  });
+    headers: new Headers(
+      retryAfter === undefined ? {} : { 'retry-after': retryAfter },
+    ),
+  };
+}
+
+test.each(['90', new Date(Date.now() + 90_000).toUTCString()])(
+  'sitemap retries once after honoring Retry-After: %s',
+  async (hint) => {
+    const minimum = /^\d+$/.test(hint)
+      ? Number(hint) * 1000
+      : Date.parse(hint) - Date.now();
+    fixture.fetch.mockResolvedValueOnce(rateLimitResponse(hint));
+    fixture.fetch.mockResolvedValueOnce({
+      status: 200,
+      text: async () => '<sitemapindex/>',
+      headers: new Headers(),
+    });
+    expect((await fetchSitemapURL(SITEMAP_URL)).status).toBe(200);
+    expect(fixture.fetch).toHaveBeenCalledTimes(2);
+    expect(sleeps).toHaveBeenCalledTimes(1);
+    expect(sleeps.mock.calls[0][0]).toBeGreaterThanOrEqual(minimum - 100);
+    expect(createSession).toHaveBeenCalledTimes(1);
+    expect(solveCloudflare).not.toHaveBeenCalled();
+  },
+);
+
+test.each([undefined, '1.5', '3600'])(
+  'sitemap stops on 429 with missing, invalid or over-budget Retry-After: %s',
+  async (hint) => {
+    fixture.fetch.mockResolvedValue(rateLimitResponse(hint));
+    await expect(fetchSitemapURL(SITEMAP_URL)).rejects.toMatchObject({
+      status: 429,
+    });
+    expect(fixture.fetch).toHaveBeenCalledTimes(1);
+    expect(sleeps).not.toHaveBeenCalled();
+  },
+);
+
+test('sitemap stops on a second 429 even with another valid Retry-After', async () => {
+  fixture.fetch.mockResolvedValue(rateLimitResponse('120'));
   await expect(fetchSitemapURL(SITEMAP_URL)).rejects.toMatchObject({
     status: 429,
   });
-  expect(fixture.fetch).toHaveBeenCalledTimes(1);
-  expect(sleeps).not.toHaveBeenCalled();
-  expect(solveCloudflare).not.toHaveBeenCalled();
+  expect(fixture.fetch).toHaveBeenCalledTimes(2);
+  expect(sleeps.mock.calls.map(([ms]) => ms)).toEqual([120_000]);
 });
 
 test('aborting sitemap backoff does not start another request', async () => {
