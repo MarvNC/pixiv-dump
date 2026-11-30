@@ -136,18 +136,26 @@ jobs:
           path: scrape-outcome.json
           if-no-files-found: error
 
-      - name: Require a complete full-scrape validation
+      - name: Check scrape health after uploading diagnostics
         if:
-          always() && github.event_name == 'workflow_dispatch' &&
-          inputs.require_complete
+          ${{ !cancelled() && (github.event_name == 'schedule' ||
+          (github.event_name == 'workflow_dispatch' && inputs.require_complete)) }}
         env:
           COMPLETE: ${{ steps.report.outputs.complete }}
+          RELEASE_ELIGIBLE: ${{ steps.report.outputs.release_eligible }}
           REPORT_RESULT: ${{ steps.report.outcome }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [[ "$REPORT_RESULT" != 'success' || "$COMPLETE" != 'true' ]]; then
-            echo 'Full scrape did not complete. Inspect the outcome and retained DB artifacts.'
-            exit 1
+          if [[ "$REPORT_RESULT" == 'success' ]]; then
+            # Healthy no-ops count as complete. Scheduled jobs may also
+            # publish verified progress when the regular time budget expires.
+            if [[ "$COMPLETE" == 'true' ||
+                  ( "$EVENT_NAME" == 'schedule' && "$RELEASE_ELIGIBLE" == 'true' ) ]]; then
+              exit 0
+            fi
           fi
+          echo '::error::Scrape did not finish successfully or save publishable progress. Inspect the scrape-outcome artifact.'
+          exit 1
 
   release:
     permissions:
