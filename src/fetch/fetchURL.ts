@@ -179,6 +179,19 @@ async function fetchBrowserResponse(
   }
 }
 
+function retryAfterDelayMs(value: string | null): number | undefined {
+  const header = value?.trim() ?? '';
+  if (/^\d+$/.test(header)) {
+    const ms = Number(header) * 1000;
+    return Number.isSafeInteger(ms) ? ms : undefined;
+  }
+  const date = Date.parse(header);
+  // Reject loose date parsing (e.g. a malformed numeric delay or two headers).
+  return Number.isFinite(date) && new Date(date).toUTCString() === header
+    ? Math.max(0, date - Date.now())
+    : undefined;
+}
+
 async function fetchURLInner(
   url: string,
   budget: FetchBudget,
@@ -193,9 +206,11 @@ async function fetchURLInner(
     if (delay > 0) await budget.sleep(delay);
   }
 
+  let waitedForRateLimit = false;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     budget.timeout();
     let httpResponse: ChallengeResponse | undefined;
+    let retryAfter: string | null = null;
     let transport: 'http' | 'browser' = useBrowserFetch ? 'browser' : 'http';
     try {
       if (useBrowserFetch) return await fetchBrowserResponse(url, budget);
@@ -212,6 +227,7 @@ async function fetchURLInner(
         REQUEST_TIMEOUT_MS,
         () => controller.abort(),
       );
+      retryAfter = response.headers.get('retry-after');
       httpResponse = {
         status: response.status,
         text,
@@ -253,9 +269,7 @@ async function fetchURLInner(
           : undefined,
       );
       if (
-        (sitemap &&
-          (error instanceof CloudflareError ||
-            (error instanceof HttpError && error.status === 429))) ||
+        (sitemap && error instanceof CloudflareError) ||
         !isTransientFetchError(error) ||
         attempt + 1 >= maxAttempts
       ) {
@@ -267,10 +281,19 @@ async function fetchURLInner(
           : 5000 * 3 ** attempt;
       // Positive jitter never undercuts a challenge's cooldown hint.
       const jitteredMs = Math.round(baseMs * (1 + Math.random() * 0.2));
-      const delayMs = Math.max(
+      let delayMs = Math.max(
         sitemap ? Math.min(jitteredMs, MAX_SITEMAP_RETRY_DELAY_MS) : jitteredMs,
         error instanceof CloudflareError ? error.retryAfterMs : 0,
       );
+
+      if (sitemap && error instanceof HttpError && error.status === 429) {
+        const serverDelayMs = retryAfterDelayMs(retryAfter);
+        if (waitedForRateLimit || serverDelayMs === undefined) throw error;
+        delayMs = Math.max(delayMs, serverDelayMs);
+        // Never cap the server's requested wait or start a retry past this budget.
+        if (delayMs >= budget.remainingMs()) throw error;
+        waitedForRateLimit = true;
+      }
       console.log(
         `Fetch retry category=${fetchErrorCategory(error)} attempt=${attempt + 1}/${maxAttempts} delayMs=${delayMs} diagnostic=${JSON.stringify(fetchDiagnostic(error))}`,
       );
