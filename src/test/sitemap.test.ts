@@ -52,6 +52,7 @@ test('the known WAF vandalism tags are explicitly ignored', () => {
     '..',
     '</title><svg onload=alert();>',
     `'"><script>alert(1)</script>`,
+    'I24339Q"><svg/onload=alert(4)>x',
   ]);
 });
 
