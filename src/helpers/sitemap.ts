@@ -14,10 +14,14 @@ export class SitemapSchemaError extends Error {
 }
 
 function parseEntries(
-  xml: string,
+  xml: unknown,
   root: 'sitemapindex' | 'urlset',
   pattern: RegExp,
 ): SitemapEntry[] {
+  if (typeof xml !== 'string') {
+    throw new SitemapSchemaError(`Expected ${root} XML text`);
+  }
+
   // Validate the entire supported document, rather than silently treating an
   // HTML error page, truncated XML, or an unrecognized entry as an empty part.
   const document = xml
@@ -56,7 +60,7 @@ function parseEntries(
   return entries;
 }
 
-export function parseSitemapIndex(xml: string): SitemapEntry[] {
+export function parseSitemapIndex(xml: unknown): SitemapEntry[] {
   return parseEntries(
     xml,
     'sitemapindex',
@@ -64,7 +68,7 @@ export function parseSitemapIndex(xml: string): SitemapEntry[] {
   );
 }
 
-export function parseUrlset(xml: string): SitemapEntry[] {
+export function parseUrlset(xml: unknown): SitemapEntry[] {
   return parseEntries(
     xml,
     'urlset',

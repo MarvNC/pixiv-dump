@@ -4,7 +4,7 @@ import {
   SITEMAP_INDEX_URL,
   SITEMAP_PROGRESS_CATEGORY,
 } from '../constants';
-import { fetchSitemapURL } from '../fetch/fetchURL';
+import { fetchURL } from '../fetch/fetchURL';
 import {
   getCategoryScraped,
   updateCategoryScraped,
@@ -31,13 +31,10 @@ export async function scrapeSitemap(signal?: AbortSignal) {
   }
 
   signal?.throwIfAborted();
-  const indexResponse = await fetchSitemapURL(SITEMAP_INDEX_URL, signal);
+  const { data } = await fetchURL(SITEMAP_INDEX_URL, { signal });
   signal?.throwIfAborted();
-  if (typeof indexResponse.data !== 'string') {
-    throw new Error('Sitemap index was not XML text');
-  }
 
-  const parts = parseSitemapIndex(indexResponse.data)
+  const parts = parseSitemapIndex(data)
     .filter((part) => isJapaneseSitemapPart(part.loc))
     .sort((a, b) => lastmodToEpochMs(b.lastmod) - lastmodToEpochMs(a.lastmod));
 
@@ -76,18 +73,15 @@ async function scrapeSitemapPart(
   part: SitemapEntry,
   signal?: AbortSignal,
 ): Promise<number> {
-  const response = await fetchSitemapURL(part.loc, signal);
+  const { data } = await fetchURL(part.loc, { signal });
   signal?.throwIfAborted();
-  if (typeof response.data !== 'string') {
-    throw new Error(`Sitemap part was not XML text: ${part.loc}`);
-  }
 
   const articles: {
     tag_name: string;
     updated_at: string;
     lastScraped: string;
   }[] = [];
-  for (const url of parseUrlset(response.data)) {
+  for (const url of parseUrlset(data)) {
     const tag_name = tagNameFromArticleUrl(url.loc);
     if (!tag_name || IGNORED_WAF_TAGS.has(tag_name)) {
       if (tag_name && IGNORED_WAF_TAGS.has(tag_name)) {

@@ -1,8 +1,9 @@
 import { sanitizedSmokeError } from '../smoke/diagnostics';
 import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test';
 import * as wreq from 'wreq-js';
+import { SITEMAP_INDEX_URL } from '../constants';
 import * as browser from '../fetch/solveCloudflare';
-import { closeSession, fetchSitemapURL, fetchURL } from '../fetch/fetchURL';
+import { closeSession, fetchURL } from '../fetch/fetchURL';
 import {
   CloudflareError,
   HttpError,
@@ -238,18 +239,33 @@ test('does not add a fourth attempt for HTTP 429 after the final handshake', asy
   expect(sleeps.mock.calls.map((call) => call[0])).toEqual([5000, 15_000]);
 });
 
-test('preserves non-JSON browser response data and status', async () => {
-  fetchWithBrowser.mockResolvedValue({
+test('hands sitemap XML off to the browser and reuses the session for articles', async () => {
+  fetchWithBrowser.mockResolvedValueOnce({
     status: 201,
     text: '<sitemapindex></sitemapindex>',
     contentType: 'application/xml',
   });
 
-  expect(await fetchURL(TARGET_URL)).toEqual({
+  expect(await fetchURL(SITEMAP_INDEX_URL)).toEqual({
     status: 201,
     data: '<sitemapindex></sitemapindex>',
   });
-  expect(fetchWithBrowser).toHaveBeenCalledTimes(1);
+  expect(fetchWithBrowser).toHaveBeenNthCalledWith(
+    1,
+    SITEMAP_INDEX_URL,
+    expect.any(FetchBudget),
+  );
+  expect(await fetchURL(TARGET_URL)).toEqual({
+    status: 200,
+    data: { tag_name: 'example' },
+  });
+  expect(fixture.fetch).toHaveBeenCalledTimes(1);
+  expect(solveCloudflare).toHaveBeenCalledTimes(1);
+  expect(fetchWithBrowser).toHaveBeenNthCalledWith(
+    2,
+    TARGET_URL,
+    expect.any(FetchBudget),
+  );
 });
 
 test('ordinary HTTP 404 responses still fail without a browser handshake', async () => {
@@ -367,7 +383,7 @@ test('a budget that cannot fit the cooldown does not spend another attempt', asy
     new CloudflareError('Cooling down', 180_000),
   );
   await expect(
-    fetchURL(TARGET_URL, new FetchBudget(100_000)),
+    fetchURL(TARGET_URL, { timeoutMs: 100_000 }),
   ).rejects.toMatchObject({ name: 'FetchTimeoutError', budgetExhausted: true });
   expect(fetchWithBrowser).toHaveBeenCalledTimes(1);
   expect(sleeps).toHaveBeenCalledWith(180_000);
@@ -376,17 +392,18 @@ test('a budget that cannot fit the cooldown does not spend another attempt', asy
 test('the same budget includes transport work, browser handoff, and retries', async () => {
   let now = 1_000_000;
   const clock = spyOn(Date, 'now').mockImplementation(() => now);
-  const budget = new FetchBudget(20_000);
+  let budget: FetchBudget | undefined;
   solveCloudflare.mockImplementation(async (received) => {
-    expect(received).toBe(budget);
+    budget = received;
+    expect(received?.remainingMs()).toBe(20_000);
     now += 16_000;
     return true;
   });
   fetchWithBrowser.mockRejectedValue(new CloudflareError());
   try {
-    await expect(fetchURL(TARGET_URL, budget)).rejects.toBeInstanceOf(
-      FetchTimeoutError,
-    );
+    await expect(
+      fetchURL(TARGET_URL, { timeoutMs: 20_000 }),
+    ).rejects.toBeInstanceOf(FetchTimeoutError);
     expect(fetchWithBrowser).toHaveBeenCalledWith(TARGET_URL, budget);
     expect(fetchWithBrowser).toHaveBeenCalledTimes(1);
   } finally {
@@ -401,9 +418,10 @@ test('aborts a hanging HTTP request when its shared budget expires', async () =>
     signal = (args[1] as { signal: AbortSignal }).signal;
     return new Promise(() => undefined);
   });
-  await expect(fetchURL(TARGET_URL, new FetchBudget(20))).rejects.toMatchObject(
-    { name: 'FetchTimeoutError', budgetExhausted: true },
-  );
+  await expect(fetchURL(TARGET_URL, { timeoutMs: 20 })).rejects.toMatchObject({
+    name: 'FetchTimeoutError',
+    budgetExhausted: true,
+  });
   expect(signal?.aborted).toBe(true);
   expect(fixture.fetch).toHaveBeenCalledTimes(1);
 });
@@ -574,13 +592,11 @@ test('HTTP challenge evidence survives a later exhausted browser deadline withou
   });
 });
 
-const SITEMAP_URL = 'https://dic.pixiv.net/sitemap.xml';
-
-test('sitemap recovers from repeated 503s with capped backoff', async () => {
+test('sitemap recovers from repeated 503s within the shared attempt limit', async () => {
   let attempts = 0;
   fixture.fetch.mockImplementation(async () => {
     attempts++;
-    return attempts < 5
+    return attempts < 3
       ? { status: 503, text: async () => 'Unavailable', headers: new Headers() }
       : {
           status: 200,
@@ -588,77 +604,13 @@ test('sitemap recovers from repeated 503s with capped backoff', async () => {
           headers: new Headers(),
         };
   });
-  expect(await fetchSitemapURL(SITEMAP_URL)).toEqual({
+  expect(await fetchURL(SITEMAP_INDEX_URL)).toEqual({
     status: 200,
     data: '<sitemapindex/>',
   });
-  expect(fixture.fetch).toHaveBeenCalledTimes(5);
-  expect(sleeps.mock.calls.map(([ms]) => ms)).toEqual([
-    5000, 15000, 45000, 60000,
-  ]);
+  expect(fixture.fetch).toHaveBeenCalledTimes(3);
+  expect(sleeps.mock.calls.map(([ms]) => ms)).toEqual([5000, 15_000]);
   expect(solveCloudflare).not.toHaveBeenCalled();
-});
-
-test('sitemap stops on confirmed challenge without handoff or retry', async () => {
-  await expect(fetchSitemapURL(SITEMAP_URL)).rejects.toBeInstanceOf(
-    CloudflareError,
-  );
-  expect(fixture.fetch).toHaveBeenCalledTimes(1);
-  expect(sleeps).not.toHaveBeenCalled();
-  expect(solveCloudflare).not.toHaveBeenCalled();
-  expect(fetchWithBrowser).not.toHaveBeenCalled();
-});
-
-function rateLimitResponse(retryAfter?: string) {
-  return {
-    status: 429,
-    text: async () => 'Too many requests',
-    headers: new Headers(
-      retryAfter === undefined ? {} : { 'retry-after': retryAfter },
-    ),
-  };
-}
-
-test.each(['90', new Date(Date.now() + 90_000).toUTCString()])(
-  'sitemap retries once after honoring Retry-After: %s',
-  async (hint) => {
-    const minimum = /^\d+$/.test(hint)
-      ? Number(hint) * 1000
-      : Date.parse(hint) - Date.now();
-    fixture.fetch.mockResolvedValueOnce(rateLimitResponse(hint));
-    fixture.fetch.mockResolvedValueOnce({
-      status: 200,
-      text: async () => '<sitemapindex/>',
-      headers: new Headers(),
-    });
-    expect((await fetchSitemapURL(SITEMAP_URL)).status).toBe(200);
-    expect(fixture.fetch).toHaveBeenCalledTimes(2);
-    expect(sleeps).toHaveBeenCalledTimes(1);
-    expect(sleeps.mock.calls[0][0]).toBeGreaterThanOrEqual(minimum - 100);
-    expect(createSession).toHaveBeenCalledTimes(1);
-    expect(solveCloudflare).not.toHaveBeenCalled();
-  },
-);
-
-test.each([undefined, '1.5', '3600'])(
-  'sitemap stops on 429 with missing, invalid or over-budget Retry-After: %s',
-  async (hint) => {
-    fixture.fetch.mockResolvedValue(rateLimitResponse(hint));
-    await expect(fetchSitemapURL(SITEMAP_URL)).rejects.toMatchObject({
-      status: 429,
-    });
-    expect(fixture.fetch).toHaveBeenCalledTimes(1);
-    expect(sleeps).not.toHaveBeenCalled();
-  },
-);
-
-test('sitemap stops on a second 429 even with another valid Retry-After', async () => {
-  fixture.fetch.mockResolvedValue(rateLimitResponse('120'));
-  await expect(fetchSitemapURL(SITEMAP_URL)).rejects.toMatchObject({
-    status: 429,
-  });
-  expect(fixture.fetch).toHaveBeenCalledTimes(2);
-  expect(sleeps.mock.calls.map(([ms]) => ms)).toEqual([120_000]);
 });
 
 test('aborting sitemap backoff does not start another request', async () => {
@@ -675,8 +627,8 @@ test('aborting sitemap backoff does not start another request', async () => {
     controller.abort(reason);
     return waiting;
   });
-  await expect(fetchSitemapURL(SITEMAP_URL, controller.signal)).rejects.toBe(
-    reason,
-  );
+  await expect(
+    fetchURL(SITEMAP_INDEX_URL, { signal: controller.signal }),
+  ).rejects.toBe(reason);
   expect(fixture.fetch).toHaveBeenCalledTimes(1);
 });

@@ -20,7 +20,8 @@ async function scrapeScenario(scenario: string) {
       getCategoryScraped: async () => '2000-01-01T00:00:00Z',
       updateCategoryScraped: async () => events.push('watermark'),
     }));
-    mock.module(root + '/src/fetch/fetchURL.ts', () => ({ fetchSitemapURL: async (url) => {
+    mock.module(root + '/src/fetch/fetchURL.ts', () => ({ fetchURL: async (url, options) => {
+      if (options?.signal !== controller.signal) throw new Error('Missing scrape signal');
       events.push(url.endsWith('sitemap.xml') ? 'index' : 'part');
       if (url.endsWith('sitemap.xml')) return {
         data: '<sitemapindex><sitemap><loc>https://dic.pixiv.net/sitemap/part/1</loc><lastmod>2026-01-01T00:00:00Z</lastmod></sitemap></sitemapindex>',
