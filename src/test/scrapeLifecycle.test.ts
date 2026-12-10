@@ -28,6 +28,7 @@ async function runScenario(scenario: string) {
     }
     let query = 0;
     let writes = 0;
+    let missingAttempts = 0;
     mock.module('@prisma/client', () => ({ PrismaClient: class {
       scrapeProgress = {
         findMany: async () => scenario === 'retry-deferred'
@@ -81,7 +82,7 @@ async function runScenario(scenario: string) {
         event('fetch:' + tag);
         if (tag === 'missing') {
           if (scenario === 'slot-recovers') {
-            if (sitemapPass === 1) throw new errors.HttpError(403, 'Forbidden');
+            if (missingAttempts++ === 0) throw new errors.HttpError(403, 'Forbidden');
             return { reading: '', header: [tag], mainText: '', summary: '', parent: null,
               related_tags: [], main_illst_url: '', updated_at: '' };
           }
@@ -143,6 +144,7 @@ test('the slot resumes after an article 403 and counts each committed write once
   expect(result.code).toBe(0);
   expect(result.report.status).toBe('complete');
   expect(result.report.upstreamRetries).toBe(1);
+  expect(result.events.filter((event) => event === 'sitemap')).toHaveLength(1);
   expect(result.report.counts).toEqual({
     total: 4,
     processed: 4,

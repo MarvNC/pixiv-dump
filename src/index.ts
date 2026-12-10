@@ -106,26 +106,30 @@ export async function main() {
     }
 
     let backoff = INITIAL_UPSTREAM_BACKOFF_MS;
+    let sitemapComplete = false;
     while (!signal.aborted) {
       const completedBefore =
         outcome.counts.successful + outcome.counts.notFound;
       const partsBefore = outcome.sitemapPartsCompleted ?? 0;
       try {
         signal.throwIfAborted();
-        outcome.phase = 'sitemap';
-        publish();
-        await scrapeSitemap(
-          signal,
-          () => {
-            outcome.sitemapPartsCompleted =
-              (outcome.sitemapPartsCompleted ?? 0) + 1;
-          },
-          (error) => {
-            outcome.sitemapPartsDeferred =
-              (outcome.sitemapPartsDeferred ?? 0) + 1;
-            recordScrapeFailure(outcome, failureStopReason(error), error);
-          },
-        );
+        if (!sitemapComplete) {
+          outcome.phase = 'sitemap';
+          publish();
+          await scrapeSitemap(
+            signal,
+            () => {
+              outcome.sitemapPartsCompleted =
+                (outcome.sitemapPartsCompleted ?? 0) + 1;
+            },
+            (error) => {
+              outcome.sitemapPartsDeferred =
+                (outcome.sitemapPartsDeferred ?? 0) + 1;
+              recordScrapeFailure(outcome, failureStopReason(error), error);
+            },
+          );
+          sitemapComplete = !outcome.error;
+        }
         signal.throwIfAborted();
         outcome.phase = 'articles';
         publish();

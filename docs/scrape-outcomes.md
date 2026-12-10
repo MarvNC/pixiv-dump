@@ -94,15 +94,16 @@ watermark. Interrupted runs retry unfinished or newly changed parts. The article
 queue resumes from the timestamps in the restored database.
 
 The workflow retries upstream pauses in the same run while the slot still has
-time. The CLI uses jittered exponential backoff from two to 30 minutes, resets
-it when work advances, and waits until `Retry-After` permits the next request.
-If a server cooldown extends past the slot, the next run restores it from the
-checkpoint and waits when it fits. Scheduled runs report `upstream-cooldown`
-when the inherited cooldown exceeds the available window. They succeed as
-recoverable runs when a verified checkpoint was saved, with `workflow.complete`
-still false. Two consecutive production scrapes that stop upstream without any
-sitemap or article progress produce a warning. Failure to validate or save state
-fails the workflow.
+time. After sitemap discovery succeeds, article retries reuse that run's
+sitemap. The CLI uses jittered exponential backoff from two to 30 minutes,
+resets it when work advances, and waits until `Retry-After` permits the next
+request. If a server cooldown extends past the slot, the next run restores it
+from the checkpoint and waits when it fits. Scheduled runs report
+`upstream-cooldown` when the inherited cooldown exceeds the available window.
+They succeed as recoverable runs when a verified checkpoint was saved, with
+`workflow.complete` still false. Two consecutive production scrapes that stop
+upstream without any sitemap or article progress produce a warning. Failure to
+validate or save state fails the workflow.
 
 A release requires all of:
 
