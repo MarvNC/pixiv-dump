@@ -2,8 +2,14 @@ import cliProgress from 'cli-progress';
 import { prisma } from '..';
 import { IGNORED_WAF_TAGS } from '../constants';
 import {
+  clearDeferredItem,
+  deferredItems,
+  deferItem,
+} from '../helpers/deferredItems';
+import {
   canDeferItem,
   failureStopReason,
+  MAX_CONSECUTIVE_ITEM_FAILURES,
   recordArticle,
   recordScrapeFailure,
   type ScrapeOutcome,
@@ -58,7 +64,13 @@ export async function scrapeAllIndividualArticles(
   const newlyNeverScraped = newlyNeverScrapedRows.filter(isNotIgnoredWafTag);
   const updatedArticles = updatedArticleRows.filter(isNotIgnoredWafTag);
 
-  const articles = [...newlyNeverScraped, ...updatedArticles];
+  const deferred = await deferredItems('article');
+  const articles = [...newlyNeverScraped, ...updatedArticles].sort(
+    (left, right) =>
+      (deferred.get(left.tag_name) ?? '').localeCompare(
+        deferred.get(right.tag_name) ?? '',
+      ),
+  );
   outcome.counts.total =
     newlyNeverScrapedRows.length + updatedArticleRows.length;
   recordArticle(outcome, 'skipped', outcome.counts.total - articles.length);
@@ -89,8 +101,10 @@ export async function scrapeAllIndividualArticles(
     while (progressBarIndex < articles.length) {
       signal.throwIfAborted();
       const { tag_name } = articles[progressBarIndex];
+      let fetched = false;
       try {
         const scraped = await scrapeSingleArticleInfo(tag_name, signal);
+        fetched = true;
         signal.throwIfAborted();
         await prisma.pixivArticle.update({
           where: { tag_name },
@@ -115,6 +129,8 @@ export async function scrapeAllIndividualArticles(
             ...(scraped.updated_at ? { updated_at: scraped.updated_at } : {}),
           },
         });
+        if (deferred.has(tag_name))
+          await clearDeferredItem('article', tag_name);
         recordArticle(outcome, 'successful');
         consecutiveFailures = 0;
       } catch (error) {
@@ -126,16 +142,29 @@ export async function scrapeAllIndividualArticles(
           console.log(`Article not found, removing from database: ${tag_name}`);
           try {
             await prisma.pixivArticle.delete({ where: { tag_name } });
+            if (deferred.has(tag_name))
+              await clearDeferredItem('article', tag_name);
             recordArticle(outcome, 'notFound');
             consecutiveFailures = 0;
           } catch (deleteError) {
             recordArticle(outcome, 'failed');
-            throw deleteError;
+            recordScrapeFailure(outcome, 'fatal-error', deleteError);
+            onProgress();
+            return;
           }
         } else {
           recordArticle(outcome, 'failed');
-          recordScrapeFailure(outcome, failureStopReason(error), error);
-          if (!canDeferItem(error, ++consecutiveFailures)) {
+          recordScrapeFailure(
+            outcome,
+            fetched ? 'fatal-error' : failureStopReason(error),
+            error,
+          );
+          const defer = !fetched && canDeferItem(error);
+          if (defer) await deferItem('article', tag_name);
+          if (
+            !defer ||
+            ++consecutiveFailures >= MAX_CONSECUTIVE_ITEM_FAILURES
+          ) {
             console.error(`Article scrape stopped: ${outcome.stopReason}`);
             onProgress();
             return;
@@ -152,9 +181,6 @@ export async function scrapeAllIndividualArticles(
         console.log(
           `Processed ${progressBarIndex}/${articles.length} articles`,
         );
-      }
-      if (progressBarIndex === newlyNeverScraped.length) {
-        console.log(`All newly added articles processed`);
       }
     }
     signal.throwIfAborted();

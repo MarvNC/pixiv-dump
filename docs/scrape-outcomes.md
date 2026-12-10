@@ -38,6 +38,8 @@ nonzero. Plain 403s use bounded fetch retries with at least a minute between
 attempts. Isolated 403s and network failures can defer the affected article or
 sitemap part while other work proceeds. Two consecutive exhausted item failures,
 a confirmed challenge, or a rate limit pause the slot. Deferred items stay due.
+The next run handles fresh work first and retries deferred items in order of
+their last deferral, so repeated failures cannot pin the front of the queue.
 Recoverable stops carry their typed reason forward and withhold release. Reports
 contain sanitized failure categories and cleanup operation names.
 

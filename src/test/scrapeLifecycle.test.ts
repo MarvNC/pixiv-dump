@@ -22,6 +22,13 @@ async function runScenario(scenario: string) {
     let query = 0;
     let writes = 0;
     mock.module('@prisma/client', () => ({ PrismaClient: class {
+      scrapeProgress = {
+        findMany: async () => scenario === 'retry-deferred'
+          ? [{ category: 'deferred:article:ok', newestScraped: '2026-01-01T00:00:00Z' }]
+          : [],
+        upsert: async ({ where }) => event('defer:' + where.category),
+        deleteMany: async ({ where }) => event('clear:' + where.category),
+      };
       pixivArticle = {
         count: async () => { event('count'); return 10; },
         update: async () => {
@@ -190,8 +197,22 @@ for (const reason of [
         : ['fetch:ok', 'fetch:missing'],
     );
     expect(result.marker).toBe(false);
+    if (deferred)
+      expect(result.events).toContain('defer:deferred:article:missing');
   });
 }
+
+test('the next run handles fresh articles before retrying and clearing a deferred article', async () => {
+  const result = await runScenario('retry-deferred');
+  expect(result.code).toBe(0);
+  expect(result.report.status).toBe('complete');
+  expect(result.events.filter((event) => event.startsWith('fetch:'))).toEqual([
+    'fetch:missing',
+    'fetch:last',
+    'fetch:ok',
+  ]);
+  expect(result.events).toContain('clear:deferred:article:ok');
+});
 
 for (const reason of ['timeout', 'sigint', 'sigterm']) {
   test(`${reason} publishes partial counts and finalizes exactly once without late writes`, async () => {

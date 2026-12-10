@@ -5,7 +5,15 @@ import {
   SITEMAP_PROGRESS_CATEGORY,
 } from '../constants';
 import { fetchURL } from '../fetch/fetchURL';
-import { canDeferItem } from '../helpers/scrapeOutcome';
+import {
+  clearDeferredItem,
+  deferredItems,
+  deferItem,
+} from '../helpers/deferredItems';
+import {
+  canDeferItem,
+  MAX_CONSECUTIVE_ITEM_FAILURES,
+} from '../helpers/scrapeOutcome';
 import {
   getCategoryScraped,
   updateCategoryScraped,
@@ -17,7 +25,6 @@ import {
   parseSitemapIndex,
   parseUrlset,
   tagNameFromArticleUrl,
-  type SitemapEntry,
 } from '../helpers/sitemap';
 
 const UPSERT_BATCH_SIZE = 50;
@@ -71,12 +78,19 @@ export async function scrapeSitemap(
       SELECT key, value FROM json_each(${JSON.stringify(Object.fromEntries(previous))})
     `;
   }
-  const dueParts = parts.filter((part) => {
-    const version = previous.get(PART_PROGRESS_PREFIX + part.loc);
-    return (
-      version === undefined || Date.parse(part.lastmod) > Date.parse(version)
+  const deferredParts = await deferredItems('sitemap');
+  const dueParts = parts
+    .filter((part) => {
+      const version = previous.get(PART_PROGRESS_PREFIX + part.loc);
+      return (
+        version === undefined || Date.parse(part.lastmod) > Date.parse(version)
+      );
+    })
+    .sort((left, right) =>
+      (deferredParts.get(left.loc) ?? '').localeCompare(
+        deferredParts.get(right.loc) ?? '',
+      ),
     );
-  });
 
   console.log(`Sitemap: ${dueParts.length}/${parts.length} parts to scrape`);
 
@@ -86,21 +100,20 @@ export async function scrapeSitemap(
   for (const part of dueParts) {
     partIndex++;
     signal?.throwIfAborted();
-    let upserted: number;
+    let data: unknown;
     try {
-      upserted = await scrapeSitemapPart(part, signal);
+      ({ data } = await fetchURL(part.loc, { signal }));
     } catch (error) {
-      if (
-        signal?.aborted ||
-        !onPartDeferred ||
-        !canDeferItem(error, ++consecutiveFailures)
-      )
+      if (signal?.aborted || !onPartDeferred || !canDeferItem(error))
         throw error;
+      await deferItem('sitemap', part.loc);
+      if (++consecutiveFailures >= MAX_CONSECUTIVE_ITEM_FAILURES) throw error;
       deferred = true;
       onPartDeferred(error);
       console.warn(`Sitemap part deferred (${partIndex}/${dueParts.length}).`);
       continue;
     }
+    const upserted = await scrapeSitemapPart(data, signal);
     consecutiveFailures = 0;
     signal?.throwIfAborted();
     const category = PART_PROGRESS_PREFIX + part.loc;
@@ -109,6 +122,8 @@ export async function scrapeSitemap(
       create: { category, newestScraped: part.lastmod },
       update: { newestScraped: part.lastmod },
     });
+    if (deferredParts.has(part.loc))
+      await clearDeferredItem('sitemap', part.loc);
     onPartComplete();
     console.log(
       `Sitemap: ${part.loc} ${partIndex}/${dueParts.length} (${upserted} upserted)`,
@@ -126,10 +141,9 @@ export async function scrapeSitemap(
 }
 
 async function scrapeSitemapPart(
-  part: SitemapEntry,
+  data: unknown,
   signal?: AbortSignal,
 ): Promise<number> {
-  const { data } = await fetchURL(part.loc, { signal });
   signal?.throwIfAborted();
 
   const articles: {
