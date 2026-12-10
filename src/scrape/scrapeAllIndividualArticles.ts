@@ -71,9 +71,9 @@ export async function scrapeAllIndividualArticles(
         deferred.get(right.tag_name) ?? '',
       ),
   );
-  outcome.counts.total =
-    newlyNeverScrapedRows.length + updatedArticleRows.length;
-  recordArticle(outcome, 'skipped', outcome.counts.total - articles.length);
+  const pendingCount = newlyNeverScrapedRows.length + updatedArticleRows.length;
+  outcome.counts.total = outcome.counts.processed + pendingCount;
+  recordArticle(outcome, 'skipped', pendingCount - articles.length);
   onProgress();
 
   console.log(

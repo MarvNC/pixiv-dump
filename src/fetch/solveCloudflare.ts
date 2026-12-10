@@ -12,6 +12,7 @@ import {
   FetchSetupError,
   FetchTimeoutError,
   FetchCleanupError,
+  parseRetryAfter,
 } from './errors';
 
 type PlaywrightBrowser = import('playwright').Browser;
@@ -440,6 +441,7 @@ export async function fetchWithBrowser(
     );
     const evidence = challengeEvidence(result);
     if (evidence) {
+      if (parseRetryAfter(result.retryAfter) !== undefined) return result;
       try {
         const navigation = await navigateForResponse(p, url, budget);
         if (navigation) result = navigation;

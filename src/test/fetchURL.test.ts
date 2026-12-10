@@ -434,14 +434,35 @@ test('uses jitter while retaining the minimum retry delay', async () => {
 });
 
 test('retries a plain HTTP 403 with a quiet interval', async () => {
-  fetchWithBrowser.mockResolvedValueOnce({
+  const forbidden = {
     status: 403,
     text: 'Forbidden',
     contentType: 'text/plain',
-  });
+  };
+  fetchWithBrowser
+    .mockResolvedValueOnce(forbidden)
+    .mockResolvedValueOnce(forbidden);
   await expect(fetchURL(TARGET_URL)).resolves.toMatchObject({ status: 200 });
-  expect(fetchWithBrowser).toHaveBeenCalledTimes(2);
-  expect(sleeps).toHaveBeenCalledWith(60_000);
+  expect(fetchWithBrowser).toHaveBeenCalledTimes(3);
+  expect(sleeps.mock.calls.map(([ms]) => ms)).toEqual([60_000, 120_000]);
+});
+
+test('honors Retry-After on a challenged HTTP 403 before starting a browser', async () => {
+  fixture.fetch.mockResolvedValue({
+    status: 403,
+    text: async () => CHALLENGE_BODY,
+    headers: new Headers({
+      'content-type': 'text/html',
+      'retry-after': '3600',
+    }),
+  });
+  await expect(fetchURL(TARGET_URL)).rejects.toMatchObject({
+    name: 'CloudflareError',
+    retryNotBefore: expect.any(Number),
+  });
+  expect(fixture.fetch).toHaveBeenCalledTimes(1);
+  expect(solveCloudflare).not.toHaveBeenCalled();
+  expect(sleeps).not.toHaveBeenCalled();
 });
 
 test('retains a browser Retry-After that exceeds the budget without sending another request', async () => {

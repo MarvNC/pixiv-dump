@@ -16,10 +16,35 @@ export class CloudflareError extends Error {
   constructor(
     message = 'Blocked by Cloudflare challenge',
     readonly retryAfterMs = 0,
+    readonly retryNotBefore?: number,
   ) {
     super(message);
     this.name = 'CloudflareError';
   }
+}
+
+export function parseRetryAfter(value?: string | null): number | undefined {
+  const header = value?.trim();
+  if (!header) return undefined;
+  const now = Date.now() / 1000;
+  const time = /^\d+$/.test(header)
+    ? Math.ceil(now) + Number(header)
+    : Math.ceil(Date.parse(header) / 1000);
+  return Number.isSafeInteger(time) && time > now ? time : undefined;
+}
+
+const retryAfterBySignal = new WeakMap<AbortSignal, number>();
+
+export function rememberRetryAfter(signal: AbortSignal, retryAt: number): void {
+  retryAfterBySignal.set(
+    signal,
+    Math.max(retryAt, retryAfterBySignal.get(signal) ?? 0),
+  );
+}
+
+export function pendingRetryAfter(signal: AbortSignal): number {
+  const retryAt = retryAfterBySignal.get(signal) ?? 0;
+  return retryAt > Date.now() / 1000 ? retryAt : 0;
 }
 
 export class FetchTimeoutError extends Error {

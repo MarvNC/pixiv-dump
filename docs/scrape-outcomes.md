@@ -35,13 +35,14 @@ run stopped during sitemap discovery therefore has zero article counts;
 
 Unknown parser, setup, or database errors stop the scrape, run cleanup, and exit
 nonzero. Plain 403s use bounded fetch retries with at least a minute between
-attempts. Isolated 403s and network failures can defer the affected article or
-sitemap part while other work proceeds. Two consecutive exhausted item failures,
-a confirmed challenge, or a rate limit pause the slot. Deferred items stay due.
-The next run handles fresh work first and retries deferred items in order of
-their last deferral, so repeated failures cannot pin the front of the queue.
-Recoverable stops carry their typed reason forward and withhold release. Reports
-contain sanitized failure categories and cleanup operation names.
+attempts, with exponential backoff. Isolated 403s and network failures can defer
+the affected article or sitemap part while other work proceeds. Two consecutive
+exhausted item failures, a confirmed challenge, or a rate limit pause requests.
+Deferred items stay due. The next run handles fresh work first and retries
+deferred items in order of their last deferral, so repeated failures cannot pin
+the front of the queue. Recoverable stops carry their typed reason forward and
+withhold release. Reports contain sanitized failure categories and cleanup
+operation names.
 
 ## Timeout, interruption and finalization
 
@@ -92,12 +93,16 @@ batches finish. Existing databases seed this tracking from the prior sitemap
 watermark. Interrupted runs retry unfinished or newly changed parts. The article
 queue resumes from the timestamps in the restored database.
 
-The fetch layer honors `Retry-After` within the request budget and carries a
-longer wait across scheduled slots. Scheduled runs report `upstream-cooldown`
-when deferring requests. They succeed as recoverable runs when a verified
-checkpoint was saved, with `workflow.complete` still false. Two consecutive
-production scrapes that stop upstream without any sitemap or article progress
-produce a warning. Failure to validate or save state fails the workflow.
+The workflow retries upstream pauses in the same run while the slot still has
+time. The CLI uses jittered exponential backoff from two to 30 minutes, resets
+it when work advances, and waits until `Retry-After` permits the next request.
+If a server cooldown extends past the slot, the next run restores it from the
+checkpoint and waits when it fits. Scheduled runs report `upstream-cooldown`
+when the inherited cooldown exceeds the available window. They succeed as
+recoverable runs when a verified checkpoint was saved, with `workflow.complete`
+still false. Two consecutive production scrapes that stop upstream without any
+sitemap or article progress produce a warning. Failure to validate or save state
+fails the workflow.
 
 A release requires all of:
 
@@ -197,9 +202,8 @@ challenge reload), rather than discarding a successful document and immediately
 making another in-page request. Unrelated redirects, subresources, stale bodies,
 and rendered DOM content are not accepted as substitutes. Navigation body reads
 share the request deadline, and response listeners are removed on every exit.
-Persistent upstream challenges still fail with the existing cooldown and release
-guards; this change does not promise access when the upstream service blocks the
-runner.
+Persistent challenges leave the run incomplete once the next retry falls outside
+the slot. The workflow saves the verified checkpoint and withholds release.
 
 ### Timeouts after a browser challenge
 

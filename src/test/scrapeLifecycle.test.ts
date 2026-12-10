@@ -16,6 +16,13 @@ async function runScenario(scenario: string) {
     const event = (name) => fs.appendFileSync(dir + '/events', name + '\\n');
     const errors = await import(root + '/src/fetch/errors.ts');
     const originalTimer = setTimeout;
+    if (scenario.startsWith('slot-')) {
+      Math.random = () => 0;
+      const retry = await import(root + '/src/helpers/upstreamRetry.ts');
+      mock.module(root + '/src/helpers/upstreamRetry.ts', () => ({ ...retry, waitUntil: async (time) => {
+        event('wait:' + Math.round((time - Date.now()) / 1000));
+      } }));
+    }
     if (scenario === 'forced-timeout') {
       globalThis.setTimeout = (fn, ms, ...args) => originalTimer(fn, ms === 30000 ? 30 : ms, ...args);
     }
@@ -41,16 +48,26 @@ async function runScenario(scenario: string) {
         },
         delete: async () => { event('delete'); if (scenario === 'delete-failed') throw new Error('private-delete-detail'); },
       };
-      $queryRaw = async () => query++ === 0
-        ? ['ok', 'missing', '..', 'last'].map(tag_name => ({ tag_name })) : [];
+      $queryRaw = async () => {
+        const index = query++;
+        const tags = index === 0 ? ['ok', 'missing', '..', 'last']
+          : index === 2 && scenario === 'slot-recovers' ? ['missing', '..'] : [];
+        return tags.map(tag_name => ({ tag_name }));
+      };
       $queryRawUnsafe = async () => { event('checkpoint'); if (scenario === 'cleanup-failed') throw new Error('private-checkpoint-detail'); };
       $disconnect = async () => { event('disconnect'); };
     }}));
     mock.module(root + '/src/fetch/fetchURL.ts', () => ({
       closeSession: async () => { event('close'); if (scenario === 'cleanup-failed') throw new Error('private-close-detail'); },
     }));
+    let sitemapPass = 0;
     mock.module(root + '/src/scrape/scrapeSitemap.ts', () => ({ scrapeSitemap: async () => {
       event('sitemap');
+      sitemapPass++;
+      if (scenario === 'slot-backoff' && sitemapPass < 3) throw new errors.HttpError(403, 'Forbidden');
+      if (scenario === 'slot-header' && sitemapPass === 1) {
+        throw new errors.HttpError(403, 'Forbidden', Math.ceil(Date.now() / 1000) + 1800);
+      }
       if (scenario === 'timeout-sitemap-failed') {
         await new Promise(resolve => setTimeout(resolve, 50));
         throw new SyntaxError('private-late-sitemap-detail');
@@ -63,6 +80,11 @@ async function runScenario(scenario: string) {
       scrapeSingleArticleInfo: async (tag) => {
         event('fetch:' + tag);
         if (tag === 'missing') {
+          if (scenario === 'slot-recovers') {
+            if (sitemapPass === 1) throw new errors.HttpError(403, 'Forbidden');
+            return { reading: '', header: [tag], mainText: '', summary: '', parent: null,
+              related_tags: [], main_illst_url: '', updated_at: '' };
+          }
           if (scenario === 'cloudflare') throw new errors.CloudflareError();
           if (scenario === 'rate-limit') throw new errors.HttpError(429, 'private-header-detail');
           if (scenario === 'access-denied') throw new errors.HttpError(403, 'private-header-detail');
@@ -88,6 +110,7 @@ async function runScenario(scenario: string) {
     process.chdir(dir);
     fs.writeFileSync('total.txt', 'stale');
     process.argv = ['bun', 'index.ts', ...((scenario.startsWith('timeout') || scenario === 'forced-timeout') ? ['--timeout=10'] : [])];
+    if (scenario.startsWith('slot-')) process.argv.push('--retry-upstream', '--timeout=600000');
     await main();
   `;
   try {
@@ -114,6 +137,50 @@ async function runScenario(scenario: string) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test('the slot resumes after an article 403 and counts each committed write once', async () => {
+  const result = await runScenario('slot-recovers');
+  expect(result.code).toBe(0);
+  expect(result.report.status).toBe('complete');
+  expect(result.report.upstreamRetries).toBe(1);
+  expect(result.report.counts).toEqual({
+    total: 4,
+    processed: 4,
+    successful: 3,
+    failed: 0,
+    notFound: 0,
+    skipped: 1,
+  });
+  expect(
+    result.events.filter(
+      (event) => event.startsWith('wait:') || event === 'checkpoint',
+    ),
+  ).toEqual(['wait:120', 'checkpoint']);
+});
+
+test('successive upstream pauses without progress double the delay', async () => {
+  const result = await runScenario('slot-backoff');
+  expect(result.report.status).toBe('complete');
+  expect(result.report.upstreamRetries).toBe(2);
+  expect(result.events.filter((event) => event.startsWith('wait:'))).toEqual([
+    'wait:120',
+    'wait:240',
+  ]);
+});
+
+test('a Retry-After past the slot deadline survives checkpointing', async () => {
+  const result = await runScenario('slot-header');
+  expect(result.report.stopReason).toBe('access-denied');
+  expect(result.report.retryNotBefore).toBeGreaterThan(
+    Date.now() / 1000 + 1700,
+  );
+  expect(
+    result.events.filter(
+      (event) => event === 'sitemap' || event.startsWith('wait:'),
+    ),
+  ).toEqual(['sitemap']);
+  expect(result.events).toContain('checkpoint');
+});
 
 test('entrypoint reports actual writes, 404 deletion, ignored tags and completion', async () => {
   const result = await runScenario('complete');
