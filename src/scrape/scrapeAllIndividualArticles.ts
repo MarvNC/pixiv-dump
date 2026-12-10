@@ -2,28 +2,16 @@ import cliProgress from 'cli-progress';
 import { prisma } from '..';
 import { IGNORED_WAF_TAGS } from '../constants';
 import {
-  CloudflareError,
-  FetchTimeoutError,
-  HttpError,
-  isTransientFetchError,
-} from '../fetch/errors';
-import {
+  canDeferItem,
+  failureStopReason,
   recordArticle,
+  recordScrapeFailure,
   type ScrapeOutcome,
-  type StopReason,
 } from '../helpers/scrapeOutcome';
 import {
   scrapeSingleArticleInfo,
   ArticleNotFoundError,
 } from './scrapeSingleArticleInfo';
-
-export function failureStopReason(error: unknown): StopReason {
-  if (error instanceof CloudflareError) return 'cloudflare';
-  if (error instanceof HttpError && error.status === 429) return 'rate-limit';
-  if (error instanceof FetchTimeoutError || isTransientFetchError(error))
-    return 'network-error';
-  return 'fatal-error';
-}
 
 /**
  * Scrape all readings for articles that have not been scraped yet or have been updated since the last scrape.
@@ -96,12 +84,13 @@ export async function scrapeAllIndividualArticles(
   }
 
   let progressBarIndex = 0;
+  let consecutiveFailures = 0;
   try {
     while (progressBarIndex < articles.length) {
       signal.throwIfAborted();
       const { tag_name } = articles[progressBarIndex];
       try {
-        const scraped = await scrapeSingleArticleInfo(tag_name);
+        const scraped = await scrapeSingleArticleInfo(tag_name, signal);
         signal.throwIfAborted();
         await prisma.pixivArticle.update({
           where: { tag_name },
@@ -127,6 +116,7 @@ export async function scrapeAllIndividualArticles(
           },
         });
         recordArticle(outcome, 'successful');
+        consecutiveFailures = 0;
       } catch (error) {
         // Cancellation must not hide an independent parser/database failure that
         // finished after the timeout. Only our exact abort reason is benign.
@@ -137,18 +127,20 @@ export async function scrapeAllIndividualArticles(
           try {
             await prisma.pixivArticle.delete({ where: { tag_name } });
             recordArticle(outcome, 'notFound');
+            consecutiveFailures = 0;
           } catch (deleteError) {
             recordArticle(outcome, 'failed');
             throw deleteError;
           }
         } else {
-          // Fetch already exhausted its bounded retries. Do not multiply them here.
           recordArticle(outcome, 'failed');
-          outcome.stopReason = failureStopReason(error);
-          outcome.error = outcome.stopReason;
-          console.error(`Article scrape stopped: ${outcome.stopReason}`);
-          onProgress();
-          return;
+          recordScrapeFailure(outcome, failureStopReason(error), error);
+          if (!canDeferItem(error, ++consecutiveFailures)) {
+            console.error(`Article scrape stopped: ${outcome.stopReason}`);
+            onProgress();
+            return;
+          }
+          console.warn(`Article deferred: ${outcome.stopReason}`);
         }
       }
       onProgress();
@@ -166,7 +158,7 @@ export async function scrapeAllIndividualArticles(
       }
     }
     signal.throwIfAborted();
-    outcome.stopReason = 'completed';
+    if (!outcome.error) outcome.stopReason = 'completed';
     onProgress();
   } finally {
     if (showBar) progressBar.stop();

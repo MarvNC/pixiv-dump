@@ -128,6 +128,92 @@ test('workflow release guard accepts completed useful work and reports counts', 
   expect(result.outputs).toContain('complete=true');
 });
 
+test('a blocked production run saves its progress and a healthy resumed no-op can release it', async () => {
+  const outcome = completeOutcome();
+  outcome.counts.total++;
+  recordArticle(outcome, 'failed');
+  outcome.stopReason = 'access-denied';
+  outcome.error = 'access-denied';
+  updateOutcomeStatus(outcome);
+  const blocked = await workflowReport(outcome, {
+    PRODUCTION_CHECKPOINT: 'true',
+    BASE_ASSET_ID: '100',
+    GITHUB_RUN_ID: '200',
+    GITHUB_RUN_ATTEMPT: '1',
+  });
+  expect(blocked.report.workflow.releaseEligible).toBe(false);
+  expect(blocked.outputs).toContain('resumable=true');
+  expect(blocked.report.resume).toEqual({
+    baseAssetId: 100,
+    runId: 200,
+    runAttempt: 1,
+    articleWrites: 1,
+    stalledRuns: 0,
+    retryNotBefore: 0,
+  });
+  const resumed = createScrapeOutcome();
+  resumed.stopReason = 'completed';
+  resumed.finalized = true;
+  resumed.database = { before: 9, after: 9 };
+  updateOutcomeStatus(resumed);
+  const complete = await workflowReport(resumed, {
+    CHECKPOINT_ARTICLE_WRITES: String(blocked.report.resume.articleWrites),
+  });
+  expect(complete.report.workflow.complete).toBe(true);
+  expect(complete.report.workflow.releaseEligible).toBe(true);
+  expect(complete.report.workflow.articleWritesSinceRelease).toBe(1);
+});
+
+test('checkpoint restore tries an older valid run after rejecting a mismatched database', async () => {
+  const script = `
+import json, sqlite3, sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+sys.path.insert(0, sys.argv[1])
+import scrape_checkpoint as checkpoint
+
+def api(endpoint, *args):
+    if endpoint.endswith('/runs'):
+        return {'workflow_runs': [
+            {'id': run_id, 'run_attempt': 1, 'run_started_at': str(run_id), 'event': 'schedule'}
+            for run_id in (200, 201, 202)]}
+    return {'artifacts': [{'name': name, 'expired': False} for name in ('db-1', 'scrape-outcome-1')]}
+
+def download(repo, run_id, name, directory):
+    if name == 'db-1':
+        db = sqlite3.connect(directory / 'pixiv.db')
+        db.executescript("CREATE TABLE PixivArticle (tag_name TEXT); INSERT INTO PixivArticle VALUES ('ok');")
+        db.close()
+    else:
+        report = {
+            'workflow': {'reportValid': True, 'scrape': 'success', 'previousDatabase': 'success', 'checkpoint': 'success'},
+            'finalized': True, 'stopReason': 'access-denied', 'cleanupErrors': [],
+            'database': {'before': 1, 'after': 2 if run_id == 201 else 1},
+            'resume': {'baseAssetId': 999 if run_id == 202 else 100, 'runId': run_id, 'runAttempt': 1,
+                       'articleWrites': 1, 'stalledRuns': 0, 'retryNotBefore': 0},
+        }
+        (directory / 'scrape-outcome.json').write_text(json.dumps(report))
+
+checkpoint.api = api
+checkpoint.download_artifact = download
+with TemporaryDirectory() as temp:
+    dest = Path(temp) / 'pixiv.db'
+    state = checkpoint.find_checkpoint('owner/repo', 'master', 203, {'id': 100, 'updated_at': 'old'}, dest)
+    assert state['runId'] == 200
+    assert checkpoint.verify_db(dest, 1)
+`;
+  const child = Bun.spawn(
+    ['python3', '-B', '-c', script, resolve('.github/scripts')],
+    { stdout: 'pipe', stderr: 'pipe' },
+  );
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if (code !== 0) throw new Error(`${stdout}\n${stderr}`);
+});
+
 for (const kind of [
   'missing',
   'invalid',

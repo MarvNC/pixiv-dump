@@ -433,6 +433,32 @@ test('uses jitter while retaining the minimum retry delay', async () => {
   expect(sleeps).toHaveBeenCalledWith(5500);
 });
 
+test('retries a plain HTTP 403 with a quiet interval', async () => {
+  fetchWithBrowser.mockResolvedValueOnce({
+    status: 403,
+    text: 'Forbidden',
+    contentType: 'text/plain',
+  });
+  await expect(fetchURL(TARGET_URL)).resolves.toMatchObject({ status: 200 });
+  expect(fetchWithBrowser).toHaveBeenCalledTimes(2);
+  expect(sleeps).toHaveBeenCalledWith(60_000);
+});
+
+test('retains a browser Retry-After that exceeds the budget without sending another request', async () => {
+  fetchWithBrowser.mockResolvedValue({
+    status: 429,
+    text: '',
+    contentType: 'text/plain',
+    retryAfter: '3600',
+  });
+  await expect(fetchURL(TARGET_URL)).rejects.toMatchObject({
+    status: 429,
+    retryNotBefore: expect.any(Number),
+  });
+  expect(fetchWithBrowser).toHaveBeenCalledTimes(1);
+  expect(sleeps).not.toHaveBeenCalled();
+});
+
 test('diagnostics never contain request URLs, query strings, or raw error text', async () => {
   const log = spyOn(console, 'log').mockImplementation(() => undefined);
   const secret = 'private-token-in-query';
@@ -466,6 +492,7 @@ test('classifies known transport failures without retrying validation or TLS set
       'Error: GET http://127.0.0.1:1: error sending request for uri (http://127.0.0.1:1/): operation timed out: operation timed out',
     ),
     new HttpError(503, 'Unavailable'),
+    new HttpError(403, 'Forbidden'),
   ])
     expect(isTransientFetchError(error)).toBe(true);
   for (const error of [
@@ -475,7 +502,6 @@ test('classifies known transport failures without retrying validation or TLS set
     ),
     new TypeError('Unexpected article shape'),
     new FetchSetupError(new Error('Timeout')),
-    new HttpError(403, 'Forbidden'),
     new FetchTimeoutError(true),
   ])
     expect(isTransientFetchError(error)).toBe(false);

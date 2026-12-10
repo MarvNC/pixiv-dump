@@ -303,6 +303,7 @@ async function pageFetch(
               text: await res.text(),
               contentType: res.headers.get('content-type') || '',
               cfMitigated: res.headers.get('cf-mitigated') || '',
+              retryAfter: res.headers.get('retry-after'),
             };
           } finally {
             clearTimeout(timer);
@@ -385,6 +386,7 @@ async function navigateForResponse(
             text: await response.text(),
             contentType: headers['content-type'] || '',
             cfMitigated: headers['cf-mitigated'] || '',
+            retryAfter: headers['retry-after'],
           };
         },
         REQUEST_TIMEOUT_MS,

@@ -5,11 +5,12 @@ import fs from 'fs';
 import { scrapeAllIndividualArticles } from './scrape/scrapeAllIndividualArticles';
 import { scrapeSitemap } from './scrape/scrapeSitemap';
 import { closeSession } from './fetch/fetchURL';
-import { failureStopReason } from './scrape/scrapeAllIndividualArticles';
 import {
   createScrapeOutcome,
+  failureStopReason,
   finalizeOutcome,
   publishOutcome,
+  recordScrapeFailure,
   type StopReason,
 } from './helpers/scrapeOutcome';
 
@@ -23,7 +24,7 @@ export async function main() {
   const publish = () => publishOutcome(outcome);
   const stop = (reason: StopReason) => {
     if (controller.signal.aborted) return;
-    outcome.stopReason = reason;
+    if (reason !== 'timeout' || !outcome.error) outcome.stopReason = reason;
     controller.abort(new Error(`Scrape stopped: ${reason}`));
     publish();
     // A stuck browser/driver must not prevent the runner's backup/summary steps.
@@ -61,15 +62,24 @@ export async function main() {
     outcome.database.before = await prisma.pixivArticle.count();
     outcome.phase = 'sitemap';
     publish();
-    await scrapeSitemap(controller.signal);
+    await scrapeSitemap(
+      controller.signal,
+      () => {
+        outcome.sitemapPartsCompleted =
+          (outcome.sitemapPartsCompleted ?? 0) + 1;
+      },
+      (error) => {
+        outcome.sitemapPartsDeferred = (outcome.sitemapPartsDeferred ?? 0) + 1;
+        recordScrapeFailure(outcome, failureStopReason(error), error);
+      },
+    );
     controller.signal.throwIfAborted();
     outcome.phase = 'articles';
     publish();
     await scrapeAllIndividualArticles(outcome, controller.signal, publish);
   } catch (error) {
     if (!controller.signal.aborted || error !== controller.signal.reason) {
-      outcome.stopReason = failureStopReason(error);
-      outcome.error = outcome.stopReason;
+      recordScrapeFailure(outcome, failureStopReason(error), error);
       console.error(`Scrape failed: ${outcome.stopReason}`);
     }
   } finally {

@@ -131,20 +131,31 @@ function serialized<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-function toFetchResponse(
-  status: number,
-  text: string,
-  contentType: string,
-  cfMitigated?: string | null,
-): FetchResponse {
-  if (challengeEvidence({ status, text, contentType, cfMitigated })) {
+function retryNotBefore(value?: string | null): number | undefined {
+  const header = value?.trim();
+  if (!header) return undefined;
+  const time = /^\d+$/.test(header)
+    ? Math.ceil(Date.now() / 1000) + Number(header)
+    : Math.ceil(Date.parse(header) / 1000);
+  return Number.isSafeInteger(time) && time > Date.now() / 1000
+    ? time
+    : undefined;
+}
+
+function toFetchResponse(response: ChallengeResponse): FetchResponse {
+  const { status, text, contentType } = response;
+  if (challengeEvidence(response)) {
     throw new CloudflareError();
   }
   if (status === 404) {
     throw new HttpError(404, 'Not found');
   }
   if (status >= 400) {
-    throw new HttpError(status, `HTTP ${status}`);
+    throw new HttpError(
+      status,
+      `HTTP ${status}`,
+      retryNotBefore(response.retryAfter),
+    );
   }
   return {
     data: parseData(text, contentType),
@@ -158,12 +169,7 @@ async function fetchBrowserResponse(
 ): Promise<FetchResponse> {
   const response = await fetchWithBrowser(url, budget);
   try {
-    return toFetchResponse(
-      response.status,
-      response.text,
-      response.contentType,
-      response.cfMitigated,
-    );
+    return toFetchResponse(response);
   } catch (error) {
     recordFetchDiagnostic(
       error,
@@ -213,6 +219,7 @@ async function fetchURLInner(
         text,
         contentType: response.headers.get('content-type') || '',
         cfMitigated: response.headers.get('cf-mitigated') || '',
+        retryAfter: response.headers.get('retry-after'),
       };
       if (challengeEvidence(httpResponse)) {
         console.log(
@@ -226,12 +233,7 @@ async function fetchURLInner(
         }
         throw new CloudflareError();
       }
-      return toFetchResponse(
-        response.status,
-        text,
-        httpResponse.contentType,
-        httpResponse.cfMitigated,
-      );
+      return toFetchResponse(httpResponse);
     } catch (error) {
       signal?.throwIfAborted();
       if (transport === 'browser' && httpResponse) {
@@ -252,15 +254,24 @@ async function fetchURLInner(
         throw error;
       }
       const baseMs =
-        error instanceof HttpError && error.status === 429
-          ? 20_000
-          : 5000 * 3 ** attempt;
+        error instanceof HttpError && error.status === 403
+          ? 60_000
+          : error instanceof HttpError && error.status === 429
+            ? 20_000
+            : 5000 * 3 ** attempt;
       // Positive jitter never undercuts a challenge's cooldown hint.
       const jitteredMs = Math.round(baseMs * (1 + Math.random() * 0.2));
       const delayMs = Math.max(
         jitteredMs,
         error instanceof CloudflareError ? error.retryAfterMs : 0,
+        error instanceof HttpError && error.retryNotBefore
+          ? error.retryNotBefore * 1000 - Date.now()
+          : 0,
       );
+      // Preserve the HTTP status and server cooldown if they outlast this request.
+      if (error instanceof HttpError && delayMs >= budget.remainingMs()) {
+        throw error;
+      }
 
       console.log(
         `Fetch retry category=${fetchErrorCategory(error)} attempt=${attempt + 1}/${MAX_ATTEMPTS} delayMs=${delayMs} diagnostic=${JSON.stringify(fetchDiagnostic(error))}`,

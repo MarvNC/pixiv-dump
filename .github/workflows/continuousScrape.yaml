@@ -13,6 +13,11 @@ on:
         description: Fail unless all pending articles are processed successfully
         type: boolean
         default: true
+      save_checkpoint:
+        description:
+          Save resumable state for scheduled scrapes (default branch only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,6 +33,7 @@ jobs:
     timeout-minutes: 360
     outputs:
       release_eligible: ${{ steps.report.outputs.release_eligible }}
+      artifact_attempt: ${{ steps.report.outputs.artifact_attempt }}
 
     steps:
       - uses: actions/checkout@v4
@@ -41,25 +47,12 @@ jobs:
         id: get_time_details
         run: echo "time_nextrun=$(($(date +%s) + 21240))" >> "$GITHUB_OUTPUT"
 
-      - name: Download pixiv.db from latest release
+      - name: Restore the latest verified database
         id: previous_db
-        run: |
-          mkdir -p db
-          LATEST_RELEASE_URL=$(curl --fail --silent --show-error \
-            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-            "https://api.github.com/repos/${{ github.repository }}/releases?per_page=20" \
-            | jq -r '[.[] | .assets[] | select(.name == "pixiv.db")][0].browser_download_url // empty')
-          if [[ -z "$LATEST_RELEASE_URL" ]]; then
-            echo "No recent release contains pixiv.db; refusing to create a partial database."
-            exit 1
-          fi
-          curl --fail --silent --show-error -L "$LATEST_RELEASE_URL" -o db/pixiv.db
-          CHECK=$(sqlite3 db/pixiv.db "PRAGMA integrity_check;")
-          echo "downloaded integrity_check: $CHECK"
-          if [[ "$CHECK" != "ok" ]]; then
-            echo "Downloaded database is malformed"
-            exit 1
-          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: python3 .github/scripts/scrape_checkpoint.py
 
       - name: Install Dependencies
         run: bun install --frozen-lockfile
@@ -72,9 +65,18 @@ jobs:
 
       - name: Check the slot has time left
         id: budget
+        env:
+          RETRY_NOT_BEFORE: ${{ steps.previous_db.outputs.retry_not_before }}
         run: |
+          NOW=$(date +%s)
+          if (( RETRY_NOT_BEFORE > NOW )); then
+            echo "Awaiting upstream Retry-After (UTC epoch $RETRY_NOT_BEFORE)."
+            echo "cooldown=true" >> "$GITHUB_OUTPUT"
+            echo "enough=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Leave time for cooperative shutdown, checkpoint, and artifact upload.
-          MS=$(((${{ steps.get_time_details.outputs.time_nextrun }} - $(date +%s) - 90) * 1000))
+          MS=$(((${{ steps.get_time_details.outputs.time_nextrun }} - NOW - 180) * 1000))
           echo "ms=$MS" >> "$GITHUB_OUTPUT"
           if (( MS >= 300000 )); then
             echo "enough=true" >> "$GITHUB_OUTPUT"
@@ -118,13 +120,25 @@ jobs:
           CHECKPOINT_RESULT: ${{ steps.checkpoint.outcome }}
           PREVIOUS_DB_RESULT: ${{ steps.previous_db.outcome }}
           BUDGET_ENOUGH: ${{ steps.budget.outputs.enough }}
+          UPSTREAM_COOLDOWN: ${{ steps.budget.outputs.cooldown }}
+          BASE_ASSET_ID: ${{ steps.previous_db.outputs.base_asset_id }}
+          CHECKPOINT_RUN_ID: ${{ steps.previous_db.outputs.checkpoint_run_id }}
+          CHECKPOINT_ARTICLE_WRITES:
+            ${{ steps.previous_db.outputs.article_writes }}
+          CHECKPOINT_STALLED_RUNS: ${{ steps.previous_db.outputs.stalled_runs }}
+          PRODUCTION_CHECKPOINT:
+            ${{ github.ref_type == 'branch' && github.ref_name ==
+            github.event.repository.default_branch && (github.event_name ==
+            'schedule' || inputs.save_checkpoint || inputs.publish_release) }}
         run: python3 .github/scripts/publish-scrape-outcome.py
 
       - name: Upload DB (including valid partial progress)
         uses: actions/upload-artifact@v4
-        if: always() && steps.checkpoint.outcome == 'success'
+        if:
+          always() && steps.checkpoint.outcome == 'success' &&
+          steps.budget.outputs.cooldown != 'true'
         with:
-          name: db
+          name: db-${{ github.run_attempt }}
           path: db/pixiv.db
           if-no-files-found: error
 
@@ -132,7 +146,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: scrape-outcome
+          name: scrape-outcome-${{ github.run_attempt }}
           path: scrape-outcome.json
           if-no-files-found: error
 
@@ -143,19 +157,21 @@ jobs:
           }}
         env:
           COMPLETE: ${{ steps.report.outputs.complete }}
-          RELEASE_ELIGIBLE: ${{ steps.report.outputs.release_eligible }}
+          RESUMABLE: ${{ steps.report.outputs.resumable }}
           REPORT_RESULT: ${{ steps.report.outcome }}
           EVENT_NAME: ${{ github.event_name }}
+          UPSTREAM_COOLDOWN: ${{ steps.budget.outputs.cooldown }}
         run: |
           if [[ "$REPORT_RESULT" == 'success' ]]; then
-            # Healthy no-ops count as complete. Scheduled jobs may also
-            # publish verified progress when the regular time budget expires.
+            if [[ "$EVENT_NAME" == 'schedule' && "$UPSTREAM_COOLDOWN" == 'true' ]]; then
+              exit 0
+            fi
             if [[ "$COMPLETE" == 'true' ||
-                  ( "$EVENT_NAME" == 'schedule' && "$RELEASE_ELIGIBLE" == 'true' ) ]]; then
+                  ( "$EVENT_NAME" == 'schedule' && "$RESUMABLE" == 'true' ) ]]; then
               exit 0
             fi
           fi
-          echo '::error::Scrape did not finish successfully or save publishable progress. Inspect the scrape-outcome artifact.'
+          echo '::error::Scrape did not complete or produce a recoverable checkpoint. Inspect the scrape outcome.'
           exit 1
 
   release:
@@ -165,10 +181,11 @@ jobs:
     runs-on: ubuntu-latest
     needs: scrape
     if:
-      github.ref_name == github.event.repository.default_branch &&
-      (github.event_name == 'schedule' || (github.event_name ==
-      'workflow_dispatch' && inputs.publish_release)) && needs.scrape.result ==
-      'success' && needs.scrape.outputs.release_eligible == 'true'
+      github.ref_type == 'branch' && github.ref_name ==
+      github.event.repository.default_branch && (github.event_name == 'schedule'
+      || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
+      && needs.scrape.result == 'success' &&
+      needs.scrape.outputs.release_eligible == 'true'
     steps:
       - name: Get Current Date
         id: date
@@ -177,13 +194,13 @@ jobs:
       - name: Download DB
         uses: actions/download-artifact@v4
         with:
-          name: db
+          name: db-${{ needs.scrape.outputs.artifact_attempt }}
           path: db
 
       - name: Download scrape outcome
         uses: actions/download-artifact@v4
         with:
-          name: scrape-outcome
+          name: scrape-outcome-${{ needs.scrape.outputs.artifact_attempt }}
 
       - name: Set release body
         id: body
@@ -191,8 +208,8 @@ jobs:
           STATUS=$(jq -r '.status' scrape-outcome.json)
           REASON=$(jq -r '.stopReason' scrape-outcome.json)
           TOTAL=$(jq -r '.database.after' scrape-outcome.json)
-          SUCCESSFUL=$(jq -r '.counts.successful' scrape-outcome.json)
-          echo "text=Scrape: $STATUS ($REASON). Total entries: $TOTAL. Successfully updated this run: $SUCCESSFUL. See scrape-outcome.json for counts and diagnostics." >> "$GITHUB_OUTPUT"
+          SUCCESSFUL=$(jq -r '.workflow.articleWritesSinceRelease' scrape-outcome.json)
+          echo "text=Scrape: $STATUS ($REASON). Total entries: $TOTAL. Article writes since previous release: $SUCCESSFUL. See scrape-outcome.json for counts and diagnostics." >> "$GITHUB_OUTPUT"
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

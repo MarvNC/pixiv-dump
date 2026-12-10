@@ -5,6 +5,7 @@ export type ChallengeResponse = {
   text: string;
   contentType: string;
   cfMitigated?: string | null;
+  retryAfter?: string | null;
 };
 
 // Cloudflare documents cf-mitigated: challenge as the authoritative signal:
