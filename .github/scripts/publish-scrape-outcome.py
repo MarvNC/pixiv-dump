@@ -41,7 +41,7 @@ def valid_report(report):
         and all(key in database and (database[key] is None or type(database[key]) is int
                 and database[key] >= 0) for key in ('before', 'after'))
         and all(type(report.get(key, 0)) is int and 0 <= report.get(key, 0) <= 2**53 - 1
-                for key in ('retryNotBefore', 'sitemapPartsCompleted', 'sitemapPartsDeferred'))
+                for key in ('retryNotBefore', 'sitemapPartsCompleted', 'sitemapPartsDeferred', 'upstreamRetries'))
     )
 
 
@@ -140,6 +140,7 @@ def main():
         f"not found: {counts['notFound']}; skipped: {counts['skipped']}.\n\n"
         f"Sitemap parts completed: {report.get('sitemapPartsCompleted', 0)}. "
         f"Deferred: {report.get('sitemapPartsDeferred', 0)}. "
+        f"Upstream retries: {report.get('upstreamRetries', 0)}. "
         f"Article writes since release: {report['workflow']['articleWritesSinceRelease']}. "
         f"Restored checkpoint run: {checkpoint_run or 'none'}.\n\n"
         f"Finalized: {report['finalized']}; "

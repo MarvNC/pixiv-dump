@@ -13,6 +13,8 @@ import {
   FetchTimeoutError,
   fetchErrorCategory,
   isTransientFetchError,
+  parseRetryAfter,
+  rememberRetryAfter,
 } from './errors';
 import { FetchBudget, REQUEST_TIMEOUT_MS } from './budget';
 import { challengeEvidence, type ChallengeResponse } from './challenge';
@@ -131,21 +133,14 @@ function serialized<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-function retryNotBefore(value?: string | null): number | undefined {
-  const header = value?.trim();
-  if (!header) return undefined;
-  const time = /^\d+$/.test(header)
-    ? Math.ceil(Date.now() / 1000) + Number(header)
-    : Math.ceil(Date.parse(header) / 1000);
-  return Number.isSafeInteger(time) && time > Date.now() / 1000
-    ? time
-    : undefined;
-}
-
 function toFetchResponse(response: ChallengeResponse): FetchResponse {
   const { status, text, contentType } = response;
   if (challengeEvidence(response)) {
-    throw new CloudflareError();
+    throw new CloudflareError(
+      undefined,
+      0,
+      parseRetryAfter(response.retryAfter),
+    );
   }
   if (status === 404) {
     throw new HttpError(404, 'Not found');
@@ -154,7 +149,7 @@ function toFetchResponse(response: ChallengeResponse): FetchResponse {
     throw new HttpError(
       status,
       `HTTP ${status}`,
-      retryNotBefore(response.retryAfter),
+      parseRetryAfter(response.retryAfter),
     );
   }
   return {
@@ -222,6 +217,9 @@ async function fetchURLInner(
         retryAfter: response.headers.get('retry-after'),
       };
       if (challengeEvidence(httpResponse)) {
+        const retryAt = parseRetryAfter(httpResponse.retryAfter);
+        if (retryAt !== undefined)
+          throw new CloudflareError(undefined, 0, retryAt);
         console.log(
           `Cloudflare challenge (attempt ${attempt + 1}/${MAX_ATTEMPTS})`,
         );
@@ -250,12 +248,17 @@ async function fetchURLInner(
           ? challengeEvidence(httpResponse) ?? undefined
           : undefined,
       );
+      const retryAt =
+        error instanceof HttpError || error instanceof CloudflareError
+          ? error.retryNotBefore
+          : undefined;
+      if (signal && retryAt !== undefined) rememberRetryAfter(signal, retryAt);
       if (!isTransientFetchError(error) || attempt + 1 >= MAX_ATTEMPTS) {
         throw error;
       }
       const baseMs =
         error instanceof HttpError && error.status === 403
-          ? 60_000
+          ? 60_000 * 2 ** attempt
           : error instanceof HttpError && error.status === 429
             ? 20_000
             : 5000 * 3 ** attempt;
@@ -264,12 +267,13 @@ async function fetchURLInner(
       const delayMs = Math.max(
         jitteredMs,
         error instanceof CloudflareError ? error.retryAfterMs : 0,
-        error instanceof HttpError && error.retryNotBefore
-          ? error.retryNotBefore * 1000 - Date.now()
-          : 0,
+        retryAt !== undefined ? retryAt * 1000 - Date.now() : 0,
       );
       // Preserve the HTTP status and server cooldown if they outlast this request.
-      if (error instanceof HttpError && delayMs >= budget.remainingMs()) {
+      if (
+        (error instanceof HttpError || retryAt !== undefined) &&
+        delayMs >= budget.remainingMs()
+      ) {
         throw error;
       }
 

@@ -42,6 +42,7 @@ export type ScrapeOutcome = {
   sitemapPartsCompleted?: number;
   sitemapPartsDeferred?: number;
   retryNotBefore?: number;
+  upstreamRetries?: number;
   error?: string;
   cleanupErrors: string[];
 };
@@ -90,7 +91,10 @@ export function recordScrapeFailure(
 ): void {
   outcome.stopReason = reason;
   outcome.error = reason;
-  if (error instanceof HttpError && error.retryNotBefore) {
+  if (
+    (error instanceof HttpError || error instanceof CloudflareError) &&
+    error.retryNotBefore
+  ) {
     outcome.retryNotBefore = error.retryNotBefore;
   }
 }
@@ -111,6 +115,16 @@ export function failureStopReason(error: unknown): StopReason {
   if (error instanceof FetchTimeoutError || isTransientFetchError(error))
     return 'network-error';
   return 'fatal-error';
+}
+
+export function isUpstreamStop(reason: StopReason): boolean {
+  return (
+    reason === 'cloudflare' ||
+    reason === 'challenge-timeout' ||
+    reason === 'access-denied' ||
+    reason === 'rate-limit' ||
+    reason === 'network-error'
+  );
 }
 
 // Consecutive failures suggest that probing more items would add traffic during an outage.

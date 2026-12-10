@@ -69,14 +69,15 @@ jobs:
           RETRY_NOT_BEFORE: ${{ steps.previous_db.outputs.retry_not_before }}
         run: |
           NOW=$(date +%s)
-          if (( RETRY_NOT_BEFORE > NOW )); then
+          # Leave time for cooperative shutdown, checkpoint, and artifact upload.
+          DEADLINE=$((${{ steps.get_time_details.outputs.time_nextrun }} - 180))
+          if (( RETRY_NOT_BEFORE >= DEADLINE )); then
             echo "Awaiting upstream Retry-After (UTC epoch $RETRY_NOT_BEFORE)."
             echo "cooldown=true" >> "$GITHUB_OUTPUT"
             echo "enough=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Leave time for cooperative shutdown, checkpoint, and artifact upload.
-          MS=$(((${{ steps.get_time_details.outputs.time_nextrun }} - NOW - 180) * 1000))
+          MS=$(((DEADLINE - NOW) * 1000))
           echo "ms=$MS" >> "$GITHUB_OUTPUT"
           if (( MS >= 300000 )); then
             echo "enough=true" >> "$GITHUB_OUTPUT"
@@ -88,8 +89,12 @@ jobs:
       - name: Scrape
         id: scrape
         if: steps.budget.outputs.enough == 'true'
-        run:
-          xvfb-run -a bun src/index.ts --timeout=${{ steps.budget.outputs.ms }}
+        env:
+          SCRAPE_TIMEOUT_MS: ${{ steps.budget.outputs.ms }}
+          RETRY_NOT_BEFORE: ${{ steps.previous_db.outputs.retry_not_before }}
+        run: |
+          xvfb-run -a bun src/index.ts --timeout="$SCRAPE_TIMEOUT_MS" \
+            --retry-upstream --retry-not-before="${RETRY_NOT_BEFORE:-0}"
 
       - name: Checkpoint SQLite
         id: checkpoint
