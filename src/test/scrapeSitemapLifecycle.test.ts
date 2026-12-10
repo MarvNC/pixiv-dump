@@ -14,7 +14,9 @@ async function scrapeScenario(scenario: string) {
     mock.module(root + '/src/index.ts', () => ({ prisma: {
       pixivArticle: { deleteMany: async () => ({ count: 0 }) },
       scrapeProgress: {
-        findMany: async () => [...progress].map(([category, newestScraped]) => ({ category, newestScraped })),
+        findMany: async ({where}) => [...progress]
+          .filter(([category]) => category.startsWith(where.category.startsWith))
+          .map(([category, newestScraped]) => ({ category, newestScraped })),
         upsert: async ({create}) => {
           events.push('checkpoint');
           progress.set(create.category, create.newestScraped);

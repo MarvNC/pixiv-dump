@@ -114,13 +114,11 @@ export function failureStopReason(error: unknown): StopReason {
 }
 
 // Consecutive failures suggest that probing more items would add traffic during an outage.
-export function canDeferItem(
-  error: unknown,
-  consecutiveFailures: number,
-): boolean {
+export const MAX_CONSECUTIVE_ITEM_FAILURES = 2;
+
+export function canDeferItem(error: unknown): boolean {
   const reason = failureStopReason(error);
   return (
-    consecutiveFailures < 2 &&
     (reason === 'access-denied' || reason === 'network-error') &&
     !(error instanceof HttpError && error.retryNotBefore)
   );
