@@ -9,8 +9,9 @@ is removed at startup.
 
 - `complete`: sitemap discovery and the article queue finished without failures.
   An empty queue can be complete, but cannot produce a release.
-- `blocked`: a typed Cloudflare challenge or HTTP 429 stopped the run after the
-  fetch layer exhausted its bounded retries. Already committed progress remains.
+- `blocked`: a Cloudflare challenge, timeout while waiting for a confirmed
+  challenge, HTTP 403 access denial, or HTTP 429 stopped the run. Already
+  committed progress remains.
 - `partial`: any other unfinished run, including time budget, interruption,
   transient network exhaustion, parser/database failures, or cleanup failure.
   Check `stopReason` and the exit code, not status alone.
@@ -32,11 +33,13 @@ before selecting the article queue and sitemap batches are not article counts. A
 run stopped during sitemap discovery therefore has zero article counts;
 `stoppedPhase` identifies that stage. `database.before/after` count all DB rows.
 
-Unknown parser, setup, or database errors stop immediately and exit nonzero.
-Recognized availability failures keep their typed reason and may exit zero, but
-never satisfy the release guard. There are no extra article-level retries on top
-of the fetch layer's shared budget. Reports contain sanitized failure categories
-and cleanup operation names, not response bodies, URLs or credentials.
+Unknown parser, setup, or database errors stop the scrape, run cleanup, and exit
+nonzero. Plain 403s use bounded fetch retries with at least a minute between
+attempts. Isolated 403s and network failures can defer the affected article or
+sitemap part while other work proceeds. Two consecutive exhausted item failures,
+a confirmed challenge, or a rate limit pause the slot. Deferred items stay due.
+Recoverable stops carry their typed reason forward and withhold release. Reports
+contain sanitized failure categories and cleanup operation names.
 
 ## Timeout, interruption and finalization
 
@@ -56,23 +59,43 @@ and unexpected process failures cannot masquerade as complete runs.
 
 ## Workflow artifacts and release guard
 
-The scheduled workflow requires a previous release database and checks its
-integrity before scraping. It never bootstraps a replacement empty database. Bun
-is pinned to 1.4.2 and dependencies use the frozen lockfile.
+The workflow starts from the newest verified production checkpoint based on the
+current release asset. It falls back to the released database when no eligible
+checkpoint is available. It validates the database with SQLite before using it.
+Bun is pinned to 1.4.2 and dependencies use the frozen lockfile.
 
 Regardless of scraper success, an always-run step checkpoints SQLite, creates a
 `.backup`, and integrity-checks the backup. Only a successful backup is uploaded
-as the `db` artifact. This retains valid partial progress even after parser,
-network, migration, or cleanup failures. A missing/corrupt database is never
-uploaded as a valid snapshot.
+as the `db-<attempt>` artifact. This retains valid partial progress even after
+parser, network, migration, or cleanup failures. A missing/corrupt database is
+never uploaded as a valid snapshot.
 
 A separate always-run, Python-stdlib reporter publishes a workflow summary and
-`scrape-outcome` artifact (file: `scrape-outcome.json`). It creates an explicit
-fallback report if setup prevented scraping or the runtime report is absent,
-invalid, or unfinished. The workflow adds its step outcomes and
+`scrape-outcome-<attempt>` artifact (file: `scrape-outcome.json`). It creates an
+explicit fallback report if setup prevented scraping or the runtime report is
+absent, invalid, or unfinished. The workflow adds its step outcomes and
 `workflow.releaseEligible` to the report. Runner loss or force-cancellation can
 prevent any remaining workflow steps from executing; no completed report or
 release is promised in that case.
+
+Scheduled default-branch runs record a resumable checkpoint after a completed
+scrape, a clean time-budget stop, or an upstream interruption with successful
+cleanup. The restore step pairs the database and report from one run attempt,
+checks the release asset ID and row count, and ignores stale checkpoints after a
+release. Manual runs on the default branch can opt in with `save_checkpoint`.
+Manual publication also saves a checkpoint in case the release job fails.
+
+Each sitemap part records its URL and last modification time after all of its
+batches finish. Existing databases seed this tracking from the prior sitemap
+watermark. Interrupted runs retry unfinished or newly changed parts. The article
+queue resumes from the timestamps in the restored database.
+
+The fetch layer honors `Retry-After` within the request budget and carries a
+longer wait across scheduled slots. Scheduled runs report `upstream-cooldown`
+when deferring requests. They succeed as recoverable runs when a verified
+checkpoint was saved, with `workflow.complete` still false. Two consecutive
+production scrapes that stop upstream without any sitemap or article progress
+produce a warning. Failure to validate or save state fails the workflow.
 
 A release requires all of:
 
@@ -80,8 +103,9 @@ A release requires all of:
    checkpoint/backup/integrity check
 2. A valid, finalized, internally consistent report without an error or cleanup
    failures
-3. At least one successful article write, zero failed articles, and nonempty
-   database counts before and after the run
+3. At least one successful article write since the previous release, including
+   writes restored from a verified checkpoint, zero failed articles in the
+   current run, and nonempty database counts before and after the run
 4. Either complete scraping or a clean, time-budget-limited partial run
 
 Thus a clean timed partial run can advance the published archive. No-progress,
@@ -132,8 +156,8 @@ than increasing retries, changing identities or weakening the release guard.
 ## Full workflow validation without publication
 
 Run **Scrape All** manually on the candidate branch with `publish_release=false`
-and `require_complete=true` (both are the manual defaults). It downloads and
-integrity-checks a copy of the latest released database, discovers the full
+and `require_complete=true` (both are the manual defaults). It restores and
+integrity-checks a copy of current production scrape state, discovers the full
 sitemap, and processes the entire normal pending/new/updated article queue. It
 does not re-fetch every unchanged historical article. Valid DB and outcome
 artifacts are retained even if validation fails.

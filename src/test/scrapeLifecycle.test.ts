@@ -58,6 +58,7 @@ async function runScenario(scenario: string) {
         if (tag === 'missing') {
           if (scenario === 'cloudflare') throw new errors.CloudflareError();
           if (scenario === 'rate-limit') throw new errors.HttpError(429, 'private-header-detail');
+          if (scenario === 'access-denied') throw new errors.HttpError(403, 'private-header-detail');
           if (scenario === 'fetch-timeout') throw new errors.FetchTimeoutError(true);
           if (scenario === 'fatal-error') throw new SyntaxError('private-body-detail');
           if (scenario === 'timeout-parse-failed') {
@@ -159,7 +160,12 @@ for (const scenario of [
   });
 }
 
-for (const reason of ['cloudflare', 'rate-limit', 'fetch-timeout']) {
+for (const reason of [
+  'cloudflare',
+  'rate-limit',
+  'fetch-timeout',
+  'access-denied',
+]) {
   test(`entrypoint preserves bounded ${reason} stop with pending articles`, async () => {
     const result = await runScenario(reason);
     expect(result.code).toBe(0);
@@ -169,16 +175,19 @@ for (const reason of ['cloudflare', 'rate-limit', 'fetch-timeout']) {
     expect(result.report.status).toBe(
       reason === 'fetch-timeout' ? 'partial' : 'blocked',
     );
+    const deferred = reason === 'fetch-timeout' || reason === 'access-denied';
     expect(result.report.counts).toEqual({
       total: 4,
-      processed: 3,
-      successful: 1,
+      processed: deferred ? 4 : 3,
+      successful: deferred ? 2 : 1,
       failed: 1,
       notFound: 0,
       skipped: 1,
     });
     expect(result.events.filter((event) => event.startsWith('fetch:'))).toEqual(
-      ['fetch:ok', 'fetch:missing'],
+      deferred
+        ? ['fetch:ok', 'fetch:missing', 'fetch:last']
+        : ['fetch:ok', 'fetch:missing'],
     );
     expect(result.marker).toBe(false);
   });
@@ -233,7 +242,7 @@ for (const scenario of [
       [
         'python3',
         '-c',
-        'import json, runpy, sys; guard = runpy.run_path(sys.argv[1]); print(guard["evaluate"](json.loads(sys.argv[2]), "success", "success", "success", "true")["workflow"]["releaseEligible"])',
+        'import json, pathlib, runpy, sys; sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent)); guard = runpy.run_path(sys.argv[1]); print(guard["evaluate"](json.loads(sys.argv[2]), "success", "success", "success", "true")["workflow"]["releaseEligible"])',
         resolve('.github/scripts/publish-scrape-outcome.py'),
         JSON.stringify(result.report),
       ],

@@ -5,6 +5,7 @@ import {
   SITEMAP_PROGRESS_CATEGORY,
 } from '../constants';
 import { fetchURL } from '../fetch/fetchURL';
+import { canDeferItem } from '../helpers/scrapeOutcome';
 import {
   getCategoryScraped,
   updateCategoryScraped,
@@ -20,8 +21,14 @@ import {
 } from '../helpers/sitemap';
 
 const UPSERT_BATCH_SIZE = 50;
+const PART_PROGRESS_PREFIX = `${SITEMAP_PROGRESS_CATEGORY}:part:`;
+const PART_PROGRESS_INITIALIZED = `${PART_PROGRESS_PREFIX}initialized`;
 
-export async function scrapeSitemap(signal?: AbortSignal) {
+export async function scrapeSitemap(
+  signal?: AbortSignal,
+  onPartComplete: () => void = () => undefined,
+  onPartDeferred?: (error: unknown) => void,
+) {
   signal?.throwIfAborted();
   const removed = await prisma.pixivArticle.deleteMany({
     where: { tag_name: { in: [...IGNORED_WAF_TAGS] } },
@@ -34,33 +41,82 @@ export async function scrapeSitemap(signal?: AbortSignal) {
   const { data } = await fetchURL(SITEMAP_INDEX_URL, { signal });
   signal?.throwIfAborted();
 
-  const parts = parseSitemapIndex(data)
+  const entries = parseSitemapIndex(data)
     .filter((part) => isJapaneseSitemapPart(part.loc))
-    .sort((a, b) => lastmodToEpochMs(b.lastmod) - lastmodToEpochMs(a.lastmod));
-
-  const lastScrape = await getCategoryScraped({
-    category: SITEMAP_PROGRESS_CATEGORY,
-    sort: 'newest',
-  });
-  const lastScrapeMs = new Date(lastScrape).getTime();
-  const dueParts = parts.filter(
-    (part) => lastmodToEpochMs(part.lastmod) > lastScrapeMs,
+    .sort((a, b) => Date.parse(a.lastmod) - Date.parse(b.lastmod));
+  const parts = [
+    ...new Map(entries.map((part) => [part.loc, part])).values(),
+  ].sort((a, b) => Date.parse(b.lastmod) - Date.parse(a.lastmod));
+  const previous = new Map(
+    (
+      await prisma.scrapeProgress.findMany({
+        where: { category: { startsWith: PART_PROGRESS_PREFIX } },
+      })
+    ).map(({ category, newestScraped }) => [category, newestScraped]),
   );
+  if (parts.length > 0 && !previous.has(PART_PROGRESS_INITIALIZED)) {
+    const legacy = await getCategoryScraped({
+      category: SITEMAP_PROGRESS_CATEGORY,
+      sort: 'newest',
+    });
+    const baseline = parts.filter(
+      (part) => Date.parse(part.lastmod) <= Date.parse(legacy),
+    );
+    for (const part of baseline)
+      previous.set(PART_PROGRESS_PREFIX + part.loc, part.lastmod);
+    previous.set(PART_PROGRESS_INITIALIZED, legacy);
+    signal?.throwIfAborted();
+    await prisma.$executeRaw`
+      INSERT OR IGNORE INTO scrapeProgress (category, newestScraped)
+      SELECT key, value FROM json_each(${JSON.stringify(Object.fromEntries(previous))})
+    `;
+  }
+  const dueParts = parts.filter((part) => {
+    const version = previous.get(PART_PROGRESS_PREFIX + part.loc);
+    return (
+      version === undefined || Date.parse(part.lastmod) > Date.parse(version)
+    );
+  });
 
   console.log(`Sitemap: ${dueParts.length}/${parts.length} parts to scrape`);
 
   let partIndex = 0;
+  let consecutiveFailures = 0;
+  let deferred = false;
   for (const part of dueParts) {
     partIndex++;
     signal?.throwIfAborted();
-    const upserted = await scrapeSitemapPart(part, signal);
+    let upserted: number;
+    try {
+      upserted = await scrapeSitemapPart(part, signal);
+    } catch (error) {
+      if (
+        signal?.aborted ||
+        !onPartDeferred ||
+        !canDeferItem(error, ++consecutiveFailures)
+      )
+        throw error;
+      deferred = true;
+      onPartDeferred(error);
+      console.warn(`Sitemap part deferred (${partIndex}/${dueParts.length}).`);
+      continue;
+    }
+    consecutiveFailures = 0;
+    signal?.throwIfAborted();
+    const category = PART_PROGRESS_PREFIX + part.loc;
+    await prisma.scrapeProgress.upsert({
+      where: { category },
+      create: { category, newestScraped: part.lastmod },
+      update: { newestScraped: part.lastmod },
+    });
+    onPartComplete();
     console.log(
       `Sitemap: ${part.loc} ${partIndex}/${dueParts.length} (${upserted} upserted)`,
     );
   }
 
   signal?.throwIfAborted();
-  if (parts.length > 0) {
+  if (parts.length > 0 && !deferred) {
     await updateCategoryScraped({
       category: SITEMAP_PROGRESS_CATEGORY,
       date: parts[0].lastmod,

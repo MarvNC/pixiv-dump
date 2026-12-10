@@ -1,7 +1,11 @@
 export class HttpError extends Error {
   status: number;
 
-  constructor(status: number, message: string) {
+  constructor(
+    status: number,
+    message: string,
+    readonly retryNotBefore?: number,
+  ) {
     super(message);
     this.name = 'HttpError';
     this.status = status;
@@ -55,6 +59,7 @@ export function isTransientFetchError(error: unknown): boolean {
   if (error instanceof CloudflareError) return true;
   if (error instanceof HttpError) {
     return (
+      error.status === 403 ||
       error.status === 408 ||
       error.status === 429 ||
       (error.status >= 500 && error.status <= 599)

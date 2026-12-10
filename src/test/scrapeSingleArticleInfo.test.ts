@@ -69,7 +69,7 @@ test('parses all fields, nested text, first section, relationships, and JST from
     fixture.expected,
   );
   expect(fetchURL.mock.calls).toEqual(
-    endpoints.map((endpoint) => [expectedUrl(endpoint)]),
+    endpoints.map((endpoint) => [expectedUrl(endpoint), { signal: undefined }]),
   );
 });
 
@@ -79,7 +79,7 @@ test('handles a headingless article, absent fields, zero counts, and URL-encoded
     fixture.expected,
   );
   expect(fetchURL.mock.calls).toEqual(
-    endpoints.map((endpoint) => [expectedUrl(endpoint)]),
+    endpoints.map((endpoint) => [expectedUrl(endpoint), { signal: undefined }]),
   );
 });
 

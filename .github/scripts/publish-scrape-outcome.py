@@ -3,12 +3,16 @@ import json
 import os
 from pathlib import Path
 
+from scrape_checkpoint import UPSTREAM_STOPS, resumable_report
+
 
 COUNT_KEYS = ('total', 'processed', 'successful', 'failed', 'notFound', 'skipped')
 REASONS = {
-    'running', 'completed', 'cloudflare', 'rate-limit', 'network-error',
+    'running', 'completed', 'cloudflare', 'challenge-timeout', 'access-denied',
+    'rate-limit', 'network-error',
     'fatal-error', 'timeout', 'sigint', 'sigterm', 'cleanup-failed',
 }
+BLOCKED_STOPS = UPSTREAM_STOPS - {'network-error'}
 
 
 def valid_report(report):
@@ -30,16 +34,18 @@ def valid_report(report):
         and (report['status'] != 'complete' or (
             report['stopReason'] == 'completed' and counts['failed'] == 0
             and counts['processed'] == counts['total']))
-        and (report['status'] != 'blocked' or report['stopReason'] in ('cloudflare', 'rate-limit'))
+        and (report['status'] != 'blocked' or report['stopReason'] in BLOCKED_STOPS)
         and (report['stopReason'] != 'completed' or report['status'] == 'complete')
         and (not report['finalized'] or report['stopReason'] != 'running')
         and isinstance(database, dict)
         and all(key in database and (database[key] is None or type(database[key]) is int
                 and database[key] >= 0) for key in ('before', 'after'))
+        and all(type(report.get(key, 0)) is int and 0 <= report.get(key, 0) <= 2**53 - 1
+                for key in ('retryNotBefore', 'sitemapPartsCompleted', 'sitemapPartsDeferred'))
     )
 
 
-def evaluate(report, scrape, checkpoint, previous, budget):
+def evaluate(report, scrape, checkpoint, previous, budget, inherited_writes=0, cooldown=False):
     valid = valid_report(report)
     if not valid:
         report = {
@@ -50,7 +56,8 @@ def evaluate(report, scrape, checkpoint, previous, budget):
         }
     if scrape == 'skipped':
         report['status'] = 'partial'
-        report['stopReason'] = 'insufficient-budget' if budget == 'false' else 'setup-failed'
+        report['stopReason'] = ('upstream-cooldown' if cooldown else
+                                'insufficient-budget' if budget == 'false' else 'setup-failed')
         report['finalized'] = False
     elif not report['finalized']:
         report['status'] = 'partial'
@@ -79,11 +86,13 @@ def evaluate(report, scrape, checkpoint, previous, budget):
     # Completion validates the scrape, including a healthy empty queue.
     # Publication additionally requires useful new work; do not mint duplicate
     # releases merely to prove that a no-op run is healthy.
-    eligible = healthy and counts['successful'] > 0 and (complete or timed_partial)
+    article_writes = inherited_writes + counts['successful']
+    eligible = healthy and article_writes > 0 and (complete or timed_partial)
     report['workflow'] = {
         'scrape': scrape, 'checkpoint': checkpoint, 'previousDatabase': previous,
         'reportValid': valid, 'releaseEligible': eligible,
         'complete': healthy and complete,
+        'articleWritesSinceRelease': article_writes,
     }
     return report
 
@@ -94,11 +103,32 @@ def main():
         report = json.loads(path.read_text())
     except (OSError, ValueError):
         report = None
+    inherited_writes = int(os.getenv('CHECKPOINT_ARTICLE_WRITES') or '0')
     report = evaluate(
         report, os.getenv('SCRAPE_RESULT', 'skipped'),
         os.getenv('CHECKPOINT_RESULT', 'skipped'),
         os.getenv('PREVIOUS_DB_RESULT', 'skipped'), os.getenv('BUDGET_ENOUGH', ''),
+        inherited_writes, os.getenv('UPSTREAM_COOLDOWN') == 'true',
     )
+    checkpoint_run = int(os.getenv('CHECKPOINT_RUN_ID') or '0')
+    previous_stalls = int(os.getenv('CHECKPOINT_STALLED_RUNS') or '0')
+    counts = report['counts']
+    resumable = resumable_report(report)
+    stalled = (report['stopReason'] in UPSTREAM_STOPS
+               and counts['successful'] + counts['notFound'] == 0
+               and report.get('sitemapPartsCompleted', 0) == 0)
+    stalled_runs = previous_stalls + 1 if stalled else 0
+    if os.getenv('PRODUCTION_CHECKPOINT') == 'true' and resumable:
+        report['resume'] = {
+            'baseAssetId': int(os.environ['BASE_ASSET_ID']),
+            'runId': int(os.environ['GITHUB_RUN_ID']),
+            'runAttempt': int(os.environ['GITHUB_RUN_ATTEMPT']),
+            'articleWrites': report['workflow']['articleWritesSinceRelease'],
+            'stalledRuns': stalled_runs,
+            'retryNotBefore': report.get('retryNotBefore', 0),
+        }
+        if stalled_runs >= 2:
+            print(f'::warning::Pixiv made no progress in {stalled_runs} consecutive production scrapes.')
     path.write_text(json.dumps(report, indent=2) + '\n')
     eligible = str(report['workflow']['releaseEligible']).lower()
     counts = report['counts']
@@ -108,6 +138,10 @@ def main():
         f"Processed: {counts['processed']}/{counts['total']}; "
         f"successful: {counts['successful']}; failed: {counts['failed']}; "
         f"not found: {counts['notFound']}; skipped: {counts['skipped']}.\n\n"
+        f"Sitemap parts completed: {report.get('sitemapPartsCompleted', 0)}. "
+        f"Deferred: {report.get('sitemapPartsDeferred', 0)}. "
+        f"Article writes since release: {report['workflow']['articleWritesSinceRelease']}. "
+        f"Restored checkpoint run: {checkpoint_run or 'none'}.\n\n"
         f"Finalized: {report['finalized']}; "
         f"SQLite backup/integrity check: {report['workflow']['checkpoint']}.\n\n"
         f"Release eligible: **{eligible}**. Valid database snapshots are retained "
@@ -121,6 +155,8 @@ def main():
         with open(os.environ['GITHUB_OUTPUT'], 'a') as handle:
             handle.write(f'release_eligible={eligible}\n')
             handle.write(f"complete={str(report['workflow']['complete']).lower()}\n")
+            handle.write(f"resumable={str(bool(resumable)).lower()}\n")
+            handle.write(f"artifact_attempt={os.getenv('GITHUB_RUN_ATTEMPT', '1')}\n")
 
 
 if __name__ == '__main__':

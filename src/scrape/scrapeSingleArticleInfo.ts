@@ -68,8 +68,8 @@ function apiUrl(path: string, tag_name: string) {
   return `${PIXIV_API_BASE_URL}${path}/${encodeURIComponent(tag_name)}?lang=ja`;
 }
 
-async function fetchJson(url: string): Promise<unknown> {
-  const response = await fetchURL(url);
+async function fetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
+  const response = await fetchURL(url, { signal });
   return response.data;
 }
 
@@ -282,6 +282,7 @@ function formatUpdatedAt(unixSeconds?: number): string {
 
 export async function scrapeSingleArticleInfo(
   tag_name: string,
+  signal?: AbortSignal,
 ): Promise<ScrapedArticle> {
   let article: ArticleApi;
   let mainText: string;
@@ -296,13 +297,13 @@ export async function scrapeSingleArticleInfo(
 
   try {
     article = parseArticleResponse(
-      await fetchJson(apiUrl('/get_article', tag_name)),
+      await fetchJson(apiUrl('/get_article', tag_name), signal),
     );
     mainText = getMainText(article);
-    breadcrumbs = await fetchJson(apiUrl('/get_breadcrumbs', tag_name))
+    breadcrumbs = await fetchJson(apiUrl('/get_breadcrumbs', tag_name), signal)
       .then(parseBreadcrumbsResponse)
       .catch(ignoreOptional);
-    info = await fetchJson(apiUrl('/get_article_info', tag_name))
+    info = await fetchJson(apiUrl('/get_article_info', tag_name), signal)
       .then(parseInfoResponse)
       .catch(ignoreOptional);
   } catch (error) {

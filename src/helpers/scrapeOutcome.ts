@@ -1,9 +1,18 @@
 import fs from 'fs';
+import { fetchDiagnostic } from '../fetch/diagnostics';
+import {
+  CloudflareError,
+  FetchTimeoutError,
+  HttpError,
+  isTransientFetchError,
+} from '../fetch/errors';
 
 export type StopReason =
   | 'running'
   | 'completed'
   | 'cloudflare'
+  | 'challenge-timeout'
+  | 'access-denied'
   | 'rate-limit'
   | 'network-error'
   | 'fatal-error'
@@ -30,6 +39,9 @@ export type ScrapeOutcome = {
     skipped: number;
   };
   database: { before: number | null; after: number | null };
+  sitemapPartsCompleted?: number;
+  sitemapPartsDeferred?: number;
+  retryNotBefore?: number;
   error?: string;
   cleanupErrors: string[];
 };
@@ -64,9 +76,54 @@ export function updateOutcomeStatus(outcome: ScrapeOutcome): void {
     outcome.cleanupErrors.length === 0
       ? 'complete'
       : outcome.stopReason === 'cloudflare' ||
+          outcome.stopReason === 'challenge-timeout' ||
+          outcome.stopReason === 'access-denied' ||
           outcome.stopReason === 'rate-limit'
         ? 'blocked'
         : 'partial';
+}
+
+export function recordScrapeFailure(
+  outcome: ScrapeOutcome,
+  reason: StopReason,
+  error: unknown,
+): void {
+  outcome.stopReason = reason;
+  outcome.error = reason;
+  if (error instanceof HttpError && error.retryNotBefore) {
+    outcome.retryNotBefore = error.retryNotBefore;
+  }
+}
+
+export function failureStopReason(error: unknown): StopReason {
+  if (error instanceof CloudflareError) return 'cloudflare';
+  if (error instanceof HttpError && error.status === 403)
+    return 'access-denied';
+  if (error instanceof HttpError && error.status === 429) return 'rate-limit';
+  if (error instanceof FetchTimeoutError) {
+    const request = fetchDiagnostic(error);
+    if (
+      request?.operation === 'challenge-wait' &&
+      (request.challengeDetection || request.precedingChallenge)
+    )
+      return 'challenge-timeout';
+  }
+  if (error instanceof FetchTimeoutError || isTransientFetchError(error))
+    return 'network-error';
+  return 'fatal-error';
+}
+
+// Consecutive failures suggest that probing more items would add traffic during an outage.
+export function canDeferItem(
+  error: unknown,
+  consecutiveFailures: number,
+): boolean {
+  const reason = failureStopReason(error);
+  return (
+    consecutiveFailures < 2 &&
+    (reason === 'access-denied' || reason === 'network-error') &&
+    !(error instanceof HttpError && error.retryNotBefore)
+  );
 }
 
 export function recordArticle(
