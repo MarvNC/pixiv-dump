@@ -263,7 +263,14 @@ async function ensureClearedPage(
   p: PlaywrightPage,
   budget: FetchBudget,
 ): Promise<void> {
-  if (!p.url().startsWith(PIXIV_BASE_URL)) {
+  // A target navigation can leave the page on a challenge for that URL alone
+  // (for example a WAF rule matching one article name). Waiting there cannot
+  // restore the session for other requests, so start again from the homepage.
+  const strandedOnTargetChallenge =
+    p.url().startsWith(PIXIV_BASE_URL) &&
+    p.url() !== PIXIV_BASE_URL &&
+    isChallengeTitle(await budget.run(() => p.title()));
+  if (!p.url().startsWith(PIXIV_BASE_URL) || strandedOnTargetChallenge) {
     await withFetchOperation('homepage-navigation', () =>
       budget.run(
         (timeout) =>

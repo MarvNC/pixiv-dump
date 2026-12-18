@@ -15,7 +15,8 @@ concurrency:
 jobs:
   live-smoke:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Two 5-minute fetch budgets plus the upstream backoff between them.
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v4

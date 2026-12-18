@@ -280,6 +280,29 @@ function formatUpdatedAt(unixSeconds?: number): string {
   )}`;
 }
 
+// A long-lived ordinary article used only to tell whether Pixiv is serving us.
+export const CONTROL_ARTICLE_TAG = 'ピクシブ百科事典';
+
+/**
+ * Whether Pixiv currently serves an ordinary article to this client. A 404 is
+ * still a served response. Any other failure means the client itself may be
+ * blocked or throttled, so a preceding item failure must not be blamed on the
+ * item alone.
+ */
+export async function isUpstreamServing(
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    parseArticleResponse(
+      await fetchJson(apiUrl('/get_article', CONTROL_ARTICLE_TAG), signal),
+    );
+    return true;
+  } catch (error) {
+    signal?.throwIfAborted();
+    return error instanceof HttpError && error.status === 404;
+  }
+}
+
 export async function scrapeSingleArticleInfo(
   tag_name: string,
   signal?: AbortSignal,

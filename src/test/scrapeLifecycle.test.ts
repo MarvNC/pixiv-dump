@@ -33,7 +33,11 @@ async function runScenario(scenario: string) {
       scrapeProgress = {
         findMany: async () => scenario === 'retry-deferred'
           ? [{ category: 'deferred:article:ok', newestScraped: '2026-01-01T00:00:00Z' }]
-          : [],
+          : scenario === 'waf-known'
+            ? [{ category: 'waf-blocked:article:missing', newestScraped: '1700000000000' }]
+            : scenario === 'waf-changed'
+              ? [{ category: 'waf-blocked:article:missing', newestScraped: '1600000000000' }]
+              : [],
         upsert: async ({ where }) => event('defer:' + where.category),
         deleteMany: async ({ where }) => event('clear:' + where.category),
       };
@@ -53,7 +57,7 @@ async function runScenario(scenario: string) {
         const index = query++;
         const tags = index === 0 ? ['ok', 'missing', '..', 'last']
           : index === 2 && scenario === 'slot-recovers' ? ['missing', '..'] : [];
-        return tags.map(tag_name => ({ tag_name }));
+        return tags.map(tag_name => ({ tag_name, lastScraped: '1700000000000' }));
       };
       $queryRawUnsafe = async () => { event('checkpoint'); if (scenario === 'cleanup-failed') throw new Error('private-checkpoint-detail'); };
       $disconnect = async () => { event('disconnect'); };
@@ -78,6 +82,7 @@ async function runScenario(scenario: string) {
     class ArticleNotFoundError extends Error {}
     mock.module(root + '/src/scrape/scrapeSingleArticleInfo.ts', () => ({
       ArticleNotFoundError,
+      isUpstreamServing: async () => { event('probe'); return scenario.startsWith('waf-'); },
       scrapeSingleArticleInfo: async (tag) => {
         event('fetch:' + tag);
         if (tag === 'missing') {
@@ -87,6 +92,11 @@ async function runScenario(scenario: string) {
               related_tags: [], main_illst_url: '', updated_at: '' };
           }
           if (scenario === 'cloudflare') throw new errors.CloudflareError();
+          if (['waf-item', 'waf-changed'].includes(scenario)) throw new errors.HttpError(403, 'Forbidden');
+          if (scenario === 'waf-challenge') throw new errors.CloudflareError();
+          if (scenario === 'waf-cooldown') {
+            throw new errors.HttpError(403, 'Forbidden', Math.ceil(Date.now() / 1000) + 1800);
+          }
           if (scenario === 'rate-limit') throw new errors.HttpError(429, 'private-header-detail');
           if (scenario === 'access-denied') throw new errors.HttpError(403, 'private-header-detail');
           if (scenario === 'fetch-timeout') throw new errors.FetchTimeoutError(true);
@@ -345,3 +355,47 @@ for (const scenario of [
     expect((await new Response(guard.stdout).text()).trim()).toBe('False');
   });
 }
+
+for (const scenario of ['waf-item', 'waf-challenge', 'waf-changed']) {
+  test(`${scenario}: an item-specific WAF rejection is skipped once others are served`, async () => {
+    const result = await runScenario(scenario);
+    expect(result.code).toBe(0);
+    expect(result.report.status).toBe('complete');
+    expect(result.report.stopReason).toBe('completed');
+    expect(result.report.error).toBeUndefined();
+    expect(result.report.counts).toEqual({
+      total: 4,
+      processed: 4,
+      successful: 2,
+      failed: 0,
+      notFound: 0,
+      skipped: 2,
+    });
+    expect(result.events.filter((event) => event.startsWith('fetch:'))).toEqual(
+      ['fetch:ok', 'fetch:missing', 'fetch:last'],
+    );
+    expect(result.events.filter((event) => event === 'probe')).toHaveLength(1);
+    expect(result.events).toContain('defer:waf-blocked:article:missing');
+    expect(result.events).not.toContain('defer:deferred:article:missing');
+    expect(result.marker).toBe(true);
+  });
+}
+
+test('an article rejected at its current revision is not requested again', async () => {
+  const result = await runScenario('waf-known');
+  expect(result.report.status).toBe('complete');
+  expect(result.report.counts.skipped).toBe(2);
+  expect(result.events.filter((event) => event.startsWith('fetch:'))).toEqual([
+    'fetch:ok',
+    'fetch:last',
+  ]);
+  expect(result.events).not.toContain('probe');
+});
+
+test('a server cooldown on an item is a client stop, not a WAF item', async () => {
+  const result = await runScenario('waf-cooldown');
+  expect(result.report.stopReason).toBe('access-denied');
+  expect(result.report.status).toBe('blocked');
+  expect(result.events).not.toContain('probe');
+  expect(result.events).not.toContain('defer:waf-blocked:article:missing');
+});

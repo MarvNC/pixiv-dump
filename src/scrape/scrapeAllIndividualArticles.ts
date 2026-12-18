@@ -1,10 +1,13 @@
 import cliProgress from 'cli-progress';
 import { prisma } from '..';
 import { IGNORED_WAF_TAGS } from '../constants';
+import { CloudflareError, HttpError } from '../fetch/errors';
 import {
   clearDeferredItem,
   deferredItems,
   deferItem,
+  markWafBlockedArticle,
+  wafBlockedArticles,
 } from '../helpers/deferredItems';
 import {
   canDeferItem,
@@ -16,8 +19,30 @@ import {
 } from '../helpers/scrapeOutcome';
 import {
   scrapeSingleArticleInfo,
+  isUpstreamServing,
   ArticleNotFoundError,
 } from './scrapeSingleArticleInfo';
+
+type PendingArticle = { tag_name: string; lastScraped: string | null };
+
+/**
+ * A request for one article can be rejected by Pixiv's WAF because of the tag
+ * name itself (for example sitemap vandalism containing HTML or script). Those
+ * responses look like a client block, so confirm with an ordinary article.
+ */
+function mayBeItemSpecificBlock(error: unknown): boolean {
+  const reason = failureStopReason(error);
+  return (
+    (reason === 'access-denied' ||
+      reason === 'cloudflare' ||
+      reason === 'challenge-timeout') &&
+    // A server cooldown applies to the client, not to one item.
+    !(
+      (error instanceof HttpError || error instanceof CloudflareError) &&
+      error.retryNotBefore
+    )
+  );
+}
 
 /**
  * Scrape all readings for articles that have not been scraped yet or have been updated since the last scrape.
@@ -34,20 +59,16 @@ export async function scrapeAllIndividualArticles(
   // We need to use queryRaw because these fields are saved as strings of numbers.
 
   // Newly never-scraped articles (lastScrapedArticle IS NULL)
-  const newlyNeverScrapedRows = await prisma.$queryRaw<
-    Array<{ tag_name: string }>
-  >`
-    SELECT tag_name
+  const newlyNeverScrapedRows = await prisma.$queryRaw<PendingArticle[]>`
+    SELECT tag_name, lastScraped
     FROM PixivArticle
     WHERE lastScrapedArticle IS NULL
     ORDER BY CAST(lastScraped as INTEGER) ASC
   `;
 
   // Updated articles (lastScrapedArticle IS NOT NULL and lastScraped > lastScrapedArticle)
-  const updatedArticleRows = await prisma.$queryRaw<
-    Array<{ tag_name: string }>
-  >`
-    SELECT tag_name
+  const updatedArticleRows = await prisma.$queryRaw<PendingArticle[]>`
+    SELECT tag_name, lastScraped
     FROM PixivArticle
     WHERE lastScrapedArticle IS NOT NULL
       AND lastScraped IS NOT NULL
@@ -59,8 +80,13 @@ export async function scrapeAllIndividualArticles(
   `;
 
   signal.throwIfAborted();
-  const isNotIgnoredWafTag = ({ tag_name }: { tag_name: string }) =>
-    !IGNORED_WAF_TAGS.has(tag_name);
+  const wafBlocked = await wafBlockedArticles();
+  const isNotIgnoredWafTag = ({ tag_name, lastScraped }: PendingArticle) =>
+    !IGNORED_WAF_TAGS.has(tag_name) &&
+    !(
+      wafBlocked.has(tag_name) &&
+      wafBlocked.get(tag_name) === (lastScraped ?? '')
+    );
   const newlyNeverScraped = newlyNeverScrapedRows.filter(isNotIgnoredWafTag);
   const updatedArticles = updatedArticleRows.filter(isNotIgnoredWafTag);
 
@@ -100,7 +126,7 @@ export async function scrapeAllIndividualArticles(
   try {
     while (progressBarIndex < articles.length) {
       signal.throwIfAborted();
-      const { tag_name } = articles[progressBarIndex];
+      const { tag_name, lastScraped } = articles[progressBarIndex];
       let fetched = false;
       try {
         const scraped = await scrapeSingleArticleInfo(tag_name, signal);
@@ -152,6 +178,20 @@ export async function scrapeAllIndividualArticles(
             onProgress();
             return;
           }
+        } else if (
+          !fetched &&
+          mayBeItemSpecificBlock(error) &&
+          (await isUpstreamServing(signal))
+        ) {
+          signal.throwIfAborted();
+          console.warn(
+            `Article rejected by Pixiv's WAF while others are served; skipping until it changes: ${tag_name}`,
+          );
+          await markWafBlockedArticle(tag_name, lastScraped ?? '');
+          if (deferred.has(tag_name))
+            await clearDeferredItem('article', tag_name);
+          recordArticle(outcome, 'skipped');
+          consecutiveFailures = 0;
         } else {
           recordArticle(outcome, 'failed');
           recordScrapeFailure(
