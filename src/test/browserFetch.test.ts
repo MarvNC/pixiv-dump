@@ -823,3 +823,29 @@ test('failure-path diagnostic inspection cannot replace the original timeout', a
   ).rejects.toMatchObject({ name: 'FetchTimeoutError', budgetExhausted: true });
   expect(fixture.listeners.size).toBe(0);
 });
+
+test('a challenge stranded on a target URL is replaced by a fresh homepage load', async () => {
+  // A WAF rule for one article can leave the shared page on that URL's challenge.
+  fixture.location.href = `${PIXIV_BASE_URL}_api/get_article/blocked`;
+  fixture.location.pathname = '/_api/get_article/blocked';
+  fixture.document.title = 'Just a moment...';
+  fixture.page.goto.mockImplementation(async () => {
+    fixture.location.href = PIXIV_BASE_URL;
+    fixture.location.pathname = '/';
+    fixture.document.title = PAGE_TITLE;
+    return undefined;
+  });
+
+  await expect(fetchWithBrowser(TARGET_URL)).resolves.toEqual(RESPONSE);
+  expect(fixture.page.goto).toHaveBeenCalledTimes(1);
+  expect((fixture.page.goto.mock.calls[0] as unknown[])[0]).toBe(
+    PIXIV_BASE_URL,
+  );
+});
+
+test('an ordinary target document is reused without another homepage load', async () => {
+  fixture.location.href = TARGET_URL;
+  fixture.location.pathname = '/sitemap.xml';
+  await expect(fetchWithBrowser(TARGET_URL)).resolves.toEqual(RESPONSE);
+  expect(fixture.page.goto).not.toHaveBeenCalled();
+});

@@ -41,6 +41,8 @@ export type ScrapeOutcome = {
   database: { before: number | null; after: number | null };
   sitemapPartsCompleted?: number;
   sitemapPartsDeferred?: number;
+  /** Pending articles skipped because they fail alone (see quarantine). */
+  articlesQuarantined?: number;
   retryNotBefore?: number;
   upstreamRetries?: number;
   error?: string;

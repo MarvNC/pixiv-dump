@@ -1,4 +1,5 @@
 """Always-run reporting and fail-closed release guard (stdlib only)."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,9 @@ REASONS = {
     'fatal-error', 'timeout', 'sigint', 'sigterm', 'cleanup-failed',
 }
 BLOCKED_STOPS = UPSTREAM_STOPS - {'network-error'}
+# Once the published archive is this old, a verified run that stopped upstream
+# may publish its committed progress instead of waiting for a complete run.
+STALE_RELEASE_HOURS = 48
 
 
 def valid_report(report):
@@ -41,11 +45,13 @@ def valid_report(report):
         and all(key in database and (database[key] is None or type(database[key]) is int
                 and database[key] >= 0) for key in ('before', 'after'))
         and all(type(report.get(key, 0)) is int and 0 <= report.get(key, 0) <= 2**53 - 1
-                for key in ('retryNotBefore', 'sitemapPartsCompleted', 'sitemapPartsDeferred', 'upstreamRetries'))
+                for key in ('retryNotBefore', 'sitemapPartsCompleted', 'sitemapPartsDeferred',
+                            'upstreamRetries', 'articlesQuarantined'))
     )
 
 
-def evaluate(report, scrape, checkpoint, previous, budget, inherited_writes=0, cooldown=False):
+def evaluate(report, scrape, checkpoint, previous, budget, inherited_writes=0, cooldown=False,
+             release_age_hours=None):
     valid = valid_report(report)
     if not valid:
         report = {
@@ -87,14 +93,46 @@ def evaluate(report, scrape, checkpoint, previous, budget, inherited_writes=0, c
     # Publication additionally requires useful new work; do not mint duplicate
     # releases merely to prove that a no-op run is healthy.
     article_writes = inherited_writes + counts['successful']
-    eligible = healthy and article_writes > 0 and (complete or timed_partial)
+    # A run stopped by Pixiv (challenge, 403, 429 or network) keeps every
+    # committed article write, exactly like a timed partial run. Normally it
+    # waits for a complete or timed run, but nothing pending (a stuck item, a
+    # long block) may freeze the archive indefinitely: once the release is
+    # stale, publish verified progress. Fatal, interrupted, unfinished or
+    # unverified runs never qualify.
+    verified_upstream_stop = bool(
+        valid and scrape == 'success' and previous == 'success'
+        and checkpoint == 'success' and report['finalized']
+        and not report['cleanupErrors']
+        and report['stopReason'] in UPSTREAM_STOPS
+        and report.get('error') in (None, report['stopReason'])
+        and (report['database']['before'] or 0) > 0
+        and (report['database']['after'] or 0) > 0
+    )
+    stale_fallback = bool(
+        verified_upstream_stop and article_writes > 0
+        and release_age_hours is not None and release_age_hours >= STALE_RELEASE_HOURS
+    )
+    eligible = (healthy and article_writes > 0 and (complete or timed_partial)) or stale_fallback
     report['workflow'] = {
         'scrape': scrape, 'checkpoint': checkpoint, 'previousDatabase': previous,
         'reportValid': valid, 'releaseEligible': eligible,
         'complete': healthy and complete,
         'articleWritesSinceRelease': article_writes,
+        'staleReleaseFallback': stale_fallback and not (healthy and (complete or timed_partial)),
     }
     return report
+
+
+def release_age_hours(updated_at, now=None):
+    """Hours since the current release asset was uploaded, or None if unknown."""
+    try:
+        uploaded = datetime.fromisoformat((updated_at or '').replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if uploaded.tzinfo is None:
+        return None
+    age = ((now or datetime.now(timezone.utc)) - uploaded).total_seconds() / 3600
+    return age if age >= 0 else None
 
 
 def main():
@@ -109,6 +147,7 @@ def main():
         os.getenv('CHECKPOINT_RESULT', 'skipped'),
         os.getenv('PREVIOUS_DB_RESULT', 'skipped'), os.getenv('BUDGET_ENOUGH', ''),
         inherited_writes, os.getenv('UPSTREAM_COOLDOWN') == 'true',
+        release_age_hours(os.getenv('BASE_ASSET_UPDATED_AT')),
     )
     checkpoint_run = int(os.getenv('CHECKPOINT_RUN_ID') or '0')
     previous_stalls = int(os.getenv('CHECKPOINT_STALLED_RUNS') or '0')
@@ -137,7 +176,8 @@ def main():
         f"Stop reason: {report['stopReason']}\n\n"
         f"Processed: {counts['processed']}/{counts['total']}; "
         f"successful: {counts['successful']}; failed: {counts['failed']}; "
-        f"not found: {counts['notFound']}; skipped: {counts['skipped']}.\n\n"
+        f"not found: {counts['notFound']}; skipped: {counts['skipped']} "
+        f"(quarantined: {report.get('articlesQuarantined', 0)}).\n\n"
         f"Sitemap parts completed: {report.get('sitemapPartsCompleted', 0)}. "
         f"Deferred: {report.get('sitemapPartsDeferred', 0)}. "
         f"Upstream retries: {report.get('upstreamRetries', 0)}. "
@@ -145,8 +185,9 @@ def main():
         f"Restored checkpoint run: {checkpoint_run or 'none'}.\n\n"
         f"Finalized: {report['finalized']}; "
         f"SQLite backup/integrity check: {report['workflow']['checkpoint']}.\n\n"
-        f"Release eligible: **{eligible}**. Valid database snapshots are retained "
-        "as the db artifact even when a release is withheld.\n"
+        f"Release eligible: **{eligible}**"
+        f"{' (stale-release fallback)' if report['workflow']['staleReleaseFallback'] else ''}. "
+        "Valid database snapshots are retained as the db artifact even when a release is withheld.\n"
     )
     print(summary)
     if os.getenv('GITHUB_STEP_SUMMARY'):

@@ -327,3 +327,25 @@ export async function scrapeSingleArticleInfo(
     updated_at: formatUpdatedAt(article.updatedAtTimestamp),
   };
 }
+
+// The site's own long-lived article, used only as a known-good comparison.
+export const CONTROL_ARTICLE_TAG = 'ピクシブ百科事典';
+
+/**
+ * Whether Pixiv currently serves and this scraper parses an ordinary article,
+ * through the same requests and parsers as any other article. If it does, a
+ * failure of another article is specific to that article; if it does not, the
+ * client may be blocked or the API may have changed, and nothing is blamed on
+ * the item.
+ */
+export async function isControlArticleServed(
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    await scrapeSingleArticleInfo(CONTROL_ARTICLE_TAG, signal);
+    return true;
+  } catch {
+    signal?.throwIfAborted();
+    return false;
+  }
+}

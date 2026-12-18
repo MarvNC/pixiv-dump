@@ -4,6 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { closeSession } from '../fetch/fetchURL';
 import { scrapeSingleArticleInfo } from '../scrape/scrapeSingleArticleInfo';
 import { sanitizedSmokeError } from './diagnostics';
+import { withUpstreamRetry } from './retry';
 
 const DIAGNOSTIC_PATH = 'diagnostics/live-smoke.json';
 const startedAt = Date.now();
@@ -29,7 +30,21 @@ async function saveDiagnostic() {
 await saveDiagnostic();
 
 try {
-  const article = await scrapeSingleArticleInfo('フリーレン');
+  const retriedErrors: unknown[] = [];
+  const article = await withUpstreamRetry(
+    () => scrapeSingleArticleInfo('フリーレン'),
+    {
+      onRetry: (error, delayMs) => {
+        retriedErrors.push(sanitizedSmokeError(error));
+        // Keep the evidence of a recovered first attempt in the artifact.
+        diagnostic = { ...diagnostic, retriedErrors };
+        console.log(
+          `Pixiv live smoke attempt failed upstream; retrying in ${delayMs}ms.`,
+        );
+        void saveDiagnostic();
+      },
+    },
+  );
   stage = 'validation';
   assert(article.reading.length > 0, 'Missing article reading');
   assert(article.mainText.length > 0, 'Missing article text');

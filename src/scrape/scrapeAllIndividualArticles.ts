@@ -1,10 +1,16 @@
 import cliProgress from 'cli-progress';
 import { prisma } from '..';
 import { IGNORED_WAF_TAGS } from '../constants';
+import { CloudflareError, HttpError } from '../fetch/errors';
 import {
   clearDeferredItem,
   deferredItems,
   deferItem,
+  clearQuarantine,
+  isQuarantined,
+  quarantineArticle,
+  quarantinedArticles,
+  type QuarantineReason,
 } from '../helpers/deferredItems';
 import {
   canDeferItem,
@@ -16,8 +22,37 @@ import {
 } from '../helpers/scrapeOutcome';
 import {
   scrapeSingleArticleInfo,
+  isControlArticleServed,
   ArticleNotFoundError,
+  ArticleSchemaError,
 } from './scrapeSingleArticleInfo';
+
+type PendingArticle = { tag_name: string; lastScraped: string | null };
+
+/**
+ * Failures that may belong to one article rather than to the client or API:
+ * Pixiv's WAF rejects some tag names (for example sitemap vandalism containing
+ * HTML or script) with a 403 or challenge that looks like a client block, and
+ * one article's data can break a parser that handles every other article.
+ * Only a control article being served normally confirms either case.
+ */
+function possibleItemFailure(error: unknown): QuarantineReason | null {
+  if (error instanceof ArticleSchemaError || error instanceof SyntaxError)
+    return 'schema';
+  const reason = failureStopReason(error);
+  if (
+    (reason === 'access-denied' ||
+      reason === 'cloudflare' ||
+      reason === 'challenge-timeout') &&
+    // A server cooldown applies to the client, not to one item.
+    !(
+      (error instanceof HttpError || error instanceof CloudflareError) &&
+      error.retryNotBefore
+    )
+  )
+    return 'waf';
+  return null;
+}
 
 /**
  * Scrape all readings for articles that have not been scraped yet or have been updated since the last scrape.
@@ -34,20 +69,16 @@ export async function scrapeAllIndividualArticles(
   // We need to use queryRaw because these fields are saved as strings of numbers.
 
   // Newly never-scraped articles (lastScrapedArticle IS NULL)
-  const newlyNeverScrapedRows = await prisma.$queryRaw<
-    Array<{ tag_name: string }>
-  >`
-    SELECT tag_name
+  const newlyNeverScrapedRows = await prisma.$queryRaw<PendingArticle[]>`
+    SELECT tag_name, lastScraped
     FROM PixivArticle
     WHERE lastScrapedArticle IS NULL
     ORDER BY CAST(lastScraped as INTEGER) ASC
   `;
 
   // Updated articles (lastScrapedArticle IS NOT NULL and lastScraped > lastScrapedArticle)
-  const updatedArticleRows = await prisma.$queryRaw<
-    Array<{ tag_name: string }>
-  >`
-    SELECT tag_name
+  const updatedArticleRows = await prisma.$queryRaw<PendingArticle[]>`
+    SELECT tag_name, lastScraped
     FROM PixivArticle
     WHERE lastScrapedArticle IS NOT NULL
       AND lastScraped IS NOT NULL
@@ -59,10 +90,20 @@ export async function scrapeAllIndividualArticles(
   `;
 
   signal.throwIfAborted();
-  const isNotIgnoredWafTag = ({ tag_name }: { tag_name: string }) =>
-    !IGNORED_WAF_TAGS.has(tag_name);
-  const newlyNeverScraped = newlyNeverScrapedRows.filter(isNotIgnoredWafTag);
-  const updatedArticles = updatedArticleRows.filter(isNotIgnoredWafTag);
+  const quarantined = await quarantinedArticles();
+  const now = Date.now();
+  let quarantinedCount = 0;
+  const isSelected = ({ tag_name, lastScraped }: PendingArticle) => {
+    if (IGNORED_WAF_TAGS.has(tag_name)) return false;
+    if (isQuarantined(quarantined.get(tag_name), lastScraped ?? '', now)) {
+      quarantinedCount++;
+      return false;
+    }
+    return true;
+  };
+  const newlyNeverScraped = newlyNeverScrapedRows.filter(isSelected);
+  const updatedArticles = updatedArticleRows.filter(isSelected);
+  outcome.articlesQuarantined = quarantinedCount;
 
   const deferred = await deferredItems('article');
   const articles = [...newlyNeverScraped, ...updatedArticles].sort(
@@ -100,8 +141,9 @@ export async function scrapeAllIndividualArticles(
   try {
     while (progressBarIndex < articles.length) {
       signal.throwIfAborted();
-      const { tag_name } = articles[progressBarIndex];
+      const { tag_name, lastScraped } = articles[progressBarIndex];
       let fetched = false;
+      let itemFailure: QuarantineReason | null = null;
       try {
         const scraped = await scrapeSingleArticleInfo(tag_name, signal);
         fetched = true;
@@ -131,6 +173,7 @@ export async function scrapeAllIndividualArticles(
         });
         if (deferred.has(tag_name))
           await clearDeferredItem('article', tag_name);
+        if (quarantined.has(tag_name)) await clearQuarantine(tag_name);
         recordArticle(outcome, 'successful');
         consecutiveFailures = 0;
       } catch (error) {
@@ -152,6 +195,21 @@ export async function scrapeAllIndividualArticles(
             onProgress();
             return;
           }
+        } else if (
+          !fetched &&
+          (itemFailure = possibleItemFailure(error)) &&
+          (await isControlArticleServed(signal))
+        ) {
+          signal.throwIfAborted();
+          console.warn(
+            `Article quarantined (${itemFailure}) while a control article is served; retrying when it changes: ${tag_name}`,
+          );
+          await quarantineArticle(tag_name, lastScraped ?? '', itemFailure);
+          if (deferred.has(tag_name))
+            await clearDeferredItem('article', tag_name);
+          recordArticle(outcome, 'skipped');
+          outcome.articlesQuarantined = (outcome.articlesQuarantined ?? 0) + 1;
+          consecutiveFailures = 0;
         } else {
           recordArticle(outcome, 'failed');
           recordScrapeFailure(

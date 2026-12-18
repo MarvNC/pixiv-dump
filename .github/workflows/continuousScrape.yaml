@@ -127,6 +127,8 @@ jobs:
           BUDGET_ENOUGH: ${{ steps.budget.outputs.enough }}
           UPSTREAM_COOLDOWN: ${{ steps.budget.outputs.cooldown }}
           BASE_ASSET_ID: ${{ steps.previous_db.outputs.base_asset_id }}
+          BASE_ASSET_UPDATED_AT:
+            ${{ steps.previous_db.outputs.base_asset_updated_at }}
           CHECKPOINT_RUN_ID: ${{ steps.previous_db.outputs.checkpoint_run_id }}
           CHECKPOINT_ARTICLE_WRITES:
             ${{ steps.previous_db.outputs.article_writes }}
@@ -214,7 +216,12 @@ jobs:
           REASON=$(jq -r '.stopReason' scrape-outcome.json)
           TOTAL=$(jq -r '.database.after' scrape-outcome.json)
           SUCCESSFUL=$(jq -r '.workflow.articleWritesSinceRelease' scrape-outcome.json)
-          echo "text=Scrape: $STATUS ($REASON). Total entries: $TOTAL. Article writes since previous release: $SUCCESSFUL. See scrape-outcome.json for counts and diagnostics." >> "$GITHUB_OUTPUT"
+          QUARANTINED=$(jq -r '.articlesQuarantined // 0' scrape-outcome.json)
+          NOTE=""
+          if [[ "$(jq -r '.workflow.staleReleaseFallback // false' scrape-outcome.json)" == 'true' ]]; then
+            NOTE=" Published as a stale-release fallback: the scrape stopped upstream before finishing, and this snapshot contains its verified progress."
+          fi
+          echo "text=Scrape: $STATUS ($REASON). Total entries: $TOTAL. Article writes since previous release: $SUCCESSFUL. Quarantined articles: $QUARANTINED.$NOTE See scrape-outcome.json for counts and diagnostics." >> "$GITHUB_OUTPUT"
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
