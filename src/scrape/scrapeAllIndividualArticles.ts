@@ -6,8 +6,11 @@ import {
   clearDeferredItem,
   deferredItems,
   deferItem,
-  markWafBlockedArticle,
-  wafBlockedArticles,
+  clearQuarantine,
+  isQuarantined,
+  quarantineArticle,
+  quarantinedArticles,
+  type QuarantineReason,
 } from '../helpers/deferredItems';
 import {
   canDeferItem,
@@ -19,20 +22,25 @@ import {
 } from '../helpers/scrapeOutcome';
 import {
   scrapeSingleArticleInfo,
-  isUpstreamServing,
+  isControlArticleServed,
   ArticleNotFoundError,
+  ArticleSchemaError,
 } from './scrapeSingleArticleInfo';
 
 type PendingArticle = { tag_name: string; lastScraped: string | null };
 
 /**
- * A request for one article can be rejected by Pixiv's WAF because of the tag
- * name itself (for example sitemap vandalism containing HTML or script). Those
- * responses look like a client block, so confirm with an ordinary article.
+ * Failures that may belong to one article rather than to the client or API:
+ * Pixiv's WAF rejects some tag names (for example sitemap vandalism containing
+ * HTML or script) with a 403 or challenge that looks like a client block, and
+ * one article's data can break a parser that handles every other article.
+ * Only a control article being served normally confirms either case.
  */
-function mayBeItemSpecificBlock(error: unknown): boolean {
+function possibleItemFailure(error: unknown): QuarantineReason | null {
+  if (error instanceof ArticleSchemaError || error instanceof SyntaxError)
+    return 'schema';
   const reason = failureStopReason(error);
-  return (
+  if (
     (reason === 'access-denied' ||
       reason === 'cloudflare' ||
       reason === 'challenge-timeout') &&
@@ -41,7 +49,9 @@ function mayBeItemSpecificBlock(error: unknown): boolean {
       (error instanceof HttpError || error instanceof CloudflareError) &&
       error.retryNotBefore
     )
-  );
+  )
+    return 'waf';
+  return null;
 }
 
 /**
@@ -80,15 +90,20 @@ export async function scrapeAllIndividualArticles(
   `;
 
   signal.throwIfAborted();
-  const wafBlocked = await wafBlockedArticles();
-  const isNotIgnoredWafTag = ({ tag_name, lastScraped }: PendingArticle) =>
-    !IGNORED_WAF_TAGS.has(tag_name) &&
-    !(
-      wafBlocked.has(tag_name) &&
-      wafBlocked.get(tag_name) === (lastScraped ?? '')
-    );
-  const newlyNeverScraped = newlyNeverScrapedRows.filter(isNotIgnoredWafTag);
-  const updatedArticles = updatedArticleRows.filter(isNotIgnoredWafTag);
+  const quarantined = await quarantinedArticles();
+  const now = Date.now();
+  let quarantinedCount = 0;
+  const isSelected = ({ tag_name, lastScraped }: PendingArticle) => {
+    if (IGNORED_WAF_TAGS.has(tag_name)) return false;
+    if (isQuarantined(quarantined.get(tag_name), lastScraped ?? '', now)) {
+      quarantinedCount++;
+      return false;
+    }
+    return true;
+  };
+  const newlyNeverScraped = newlyNeverScrapedRows.filter(isSelected);
+  const updatedArticles = updatedArticleRows.filter(isSelected);
+  outcome.articlesQuarantined = quarantinedCount;
 
   const deferred = await deferredItems('article');
   const articles = [...newlyNeverScraped, ...updatedArticles].sort(
@@ -128,6 +143,7 @@ export async function scrapeAllIndividualArticles(
       signal.throwIfAborted();
       const { tag_name, lastScraped } = articles[progressBarIndex];
       let fetched = false;
+      let itemFailure: QuarantineReason | null = null;
       try {
         const scraped = await scrapeSingleArticleInfo(tag_name, signal);
         fetched = true;
@@ -157,6 +173,7 @@ export async function scrapeAllIndividualArticles(
         });
         if (deferred.has(tag_name))
           await clearDeferredItem('article', tag_name);
+        if (quarantined.has(tag_name)) await clearQuarantine(tag_name);
         recordArticle(outcome, 'successful');
         consecutiveFailures = 0;
       } catch (error) {
@@ -180,17 +197,18 @@ export async function scrapeAllIndividualArticles(
           }
         } else if (
           !fetched &&
-          mayBeItemSpecificBlock(error) &&
-          (await isUpstreamServing(signal))
+          (itemFailure = possibleItemFailure(error)) &&
+          (await isControlArticleServed(signal))
         ) {
           signal.throwIfAborted();
           console.warn(
-            `Article rejected by Pixiv's WAF while others are served; skipping until it changes: ${tag_name}`,
+            `Article quarantined (${itemFailure}) while a control article is served; retrying when it changes: ${tag_name}`,
           );
-          await markWafBlockedArticle(tag_name, lastScraped ?? '');
+          await quarantineArticle(tag_name, lastScraped ?? '', itemFailure);
           if (deferred.has(tag_name))
             await clearDeferredItem('article', tag_name);
           recordArticle(outcome, 'skipped');
+          outcome.articlesQuarantined = (outcome.articlesQuarantined ?? 0) + 1;
           consecutiveFailures = 0;
         } else {
           recordArticle(outcome, 'failed');

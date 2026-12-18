@@ -128,6 +128,7 @@ def main():
 
     with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as handle:
         handle.write(f'base_asset_id={asset["id"]}\n')
+        handle.write(f'base_asset_updated_at={asset["updated_at"]}\n')
         handle.write(f'checkpoint_run_id={state["runId"]}\n')
         handle.write(f'article_writes={state["articleWrites"]}\n')
         handle.write(f'stalled_runs={state["stalledRuns"]}\n')

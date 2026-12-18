@@ -9,6 +9,7 @@ import {
   publishOutcome,
   recordArticle,
   updateOutcomeStatus,
+  type StopReason,
 } from '../helpers/scrapeOutcome';
 
 function completeOutcome() {
@@ -414,4 +415,94 @@ test('a late timeout cannot hide a previously recorded fatal error', () => {
   outcome.error = 'fatal-error';
   outcome.stopReason = 'timeout';
   expect(outcomeExitCode(outcome)).toBe(1);
+});
+
+function blockedOutcome(stopReason: StopReason = 'access-denied') {
+  const outcome = completeOutcome();
+  outcome.counts.total++;
+  recordArticle(outcome, 'failed');
+  outcome.stopReason = stopReason;
+  outcome.error = stopReason;
+  updateOutcomeStatus(outcome);
+  return outcome;
+}
+
+const hoursAgo = (hours: number) =>
+  new Date(Date.now() - hours * 3_600_000).toISOString();
+
+for (const stopReason of [
+  'access-denied',
+  'cloudflare',
+  'challenge-timeout',
+  'rate-limit',
+  'network-error',
+] as const) {
+  test(`a verified ${stopReason} stop publishes its progress once the release is stale`, async () => {
+    const result = await workflowReport(blockedOutcome(stopReason), {
+      BASE_ASSET_UPDATED_AT: hoursAgo(49),
+    });
+    expect(result.report.workflow.releaseEligible).toBe(true);
+    expect(result.report.workflow.staleReleaseFallback).toBe(true);
+    expect(result.report.workflow.complete).toBe(false);
+    expect(result.summary).toContain('stale-release fallback');
+  });
+}
+
+test('a blocked run waits for a complete run while the release is fresh', async () => {
+  for (const env of [
+    { BASE_ASSET_UPDATED_AT: hoursAgo(47) } as Record<string, string>,
+    { BASE_ASSET_UPDATED_AT: 'not-a-date' },
+    {},
+  ]) {
+    const result = await workflowReport(blockedOutcome(), env);
+    expect(result.report.workflow.releaseEligible).toBe(false);
+    expect(result.report.workflow.staleReleaseFallback).toBe(false);
+  }
+});
+
+test('the stale-release fallback never publishes unverified, fatal or useless runs', async () => {
+  const stale = { BASE_ASSET_UPDATED_AT: hoursAgo(100) };
+  const cases: Array<[unknown, Record<string, string>]> = [
+    [blockedOutcome(), { ...stale, CHECKPOINT_RESULT: 'failure' }],
+    [blockedOutcome(), { ...stale, PREVIOUS_DB_RESULT: 'failure' }],
+    [blockedOutcome(), { ...stale, SCRAPE_RESULT: 'failure' }],
+    [{ ...blockedOutcome(), finalized: false }, stale],
+    [{ ...blockedOutcome(), cleanupErrors: ['database count failed'] }, stale],
+    [{ ...blockedOutcome(), error: 'fatal-error' }, stale],
+    [
+      {
+        ...blockedOutcome(),
+        counts: {
+          total: 1,
+          processed: 1,
+          successful: 0,
+          failed: 1,
+          notFound: 0,
+          skipped: 0,
+        },
+      },
+      stale,
+    ],
+  ];
+  for (const [report, env] of cases) {
+    const result = await workflowReport(report, env);
+    expect(result.report.workflow.releaseEligible).toBe(false);
+  }
+  const fatal = blockedOutcome();
+  fatal.stopReason = 'fatal-error';
+  fatal.error = 'fatal-error';
+  updateOutcomeStatus(fatal);
+  const result = await workflowReport(fatal, stale);
+  expect(result.report.workflow.releaseEligible).toBe(false);
+});
+
+test('a normal release is not labelled as a fallback, and quarantine is reported', async () => {
+  const outcome = completeOutcome();
+  outcome.articlesQuarantined = 3;
+  const result = await workflowReport(outcome, {
+    BASE_ASSET_UPDATED_AT: hoursAgo(100),
+  });
+  expect(result.report.workflow.releaseEligible).toBe(true);
+  expect(result.report.workflow.staleReleaseFallback).toBe(false);
+  expect(result.summary).toContain('quarantined: 3');
 });

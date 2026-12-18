@@ -48,12 +48,18 @@ test('parseUrlset extracts article tags and lastmod', () => {
 });
 
 test('the known WAF vandalism tags are explicitly ignored', () => {
-  expect([...IGNORED_WAF_TAGS]).toEqual([
+  for (const tag of [
     '..',
     '</title><svg onload=alert();>',
     `'"><script>alert(1)</script>`,
     'I24339Q"><svg/onload=alert(4)>x',
-  ]);
+    '<img src=x onerror=alert(1)>',
+    '<svg onload=alert(2)>',
+    'T\\u003c/script\\u003e179681',
+    "QU179682' onfocus='window.__pwn=8",
+  ])
+    expect(IGNORED_WAF_TAGS.has(tag)).toBe(true);
+  expect(IGNORED_WAF_TAGS.size).toBe(14);
 });
 
 test('accepts legitimately empty URL sets including a self-closing root', () => {

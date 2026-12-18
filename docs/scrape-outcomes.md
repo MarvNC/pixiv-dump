@@ -23,7 +23,11 @@ Article counters describe the queue selected after sitemap discovery:
 - `successful`: article fetch/parse and database update both succeeded
 - `failed`: a terminal article fetch, parse, update, or deletion failed
 - `notFound`: a confirmed article 404 was successfully removed from the database
-- `skipped`: a known ignored WAF tag excluded from the selected queue
+- `skipped`: a known ignored WAF tag or a quarantined article (below), excluded
+  from the selected queue or skipped after confirmation
+
+`articlesQuarantined` reports how many pending articles are currently
+quarantined, including any confirmed during this run.
 
 `total - processed` entries remain pending. Retry attempts do not increase
 counters. An in-flight article interrupted before a completed write remains
@@ -117,9 +121,22 @@ A release requires all of:
 4. Either complete scraping or a clean, time-budget-limited partial run
 
 Thus a clean timed partial run can advance the published archive. No-progress,
-Cloudflare/429, transient failures, fatal errors, signal interruptions, and
-unfinished shutdowns retain artifacts without publishing a release. Releases
-include their JSON outcome and say whether scraping completed or timed out.
+fatal errors, signal interruptions, and unfinished shutdowns retain artifacts
+without publishing a release. Releases include their JSON outcome and say
+whether scraping completed or timed out.
+
+**Stale-release fallback.** A run stopped upstream (challenge, 403, 429 or
+network exhaustion) normally waits for a later complete or timed run. Its
+committed article writes are as valid as a timed partial run's, so once the
+current release asset is at least 48 hours old (`STALE_RELEASE_HOURS`), such a
+run is publishable when it also passes every verification above except the
+completion requirement: successful scraper, previous-database and
+checkpoint/integrity steps, a valid finalized report whose only error is its
+upstream stop reason, no cleanup errors, nonempty database counts, and at least
+one article write since the previous release. Fatal, interrupted, unfinished or
+unverified runs never qualify. `workflow.staleReleaseFallback` and the release
+notes mark such a release. This bounds how long any stuck item or prolonged
+block can freeze the published archive without hiding the incomplete status.
 
 ## Offline verification
 
@@ -143,6 +160,33 @@ HTTP and browser responses use the same challenge detector. The documented
 inspect HTML interstitials, not JSON article text or nonblocking JavaScript
 Detection scripts injected into successful pages. Genuine challenges still stop
 the scrape and withhold releases after bounded retries.
+
+### Item-specific failures and quarantine
+
+Pixiv's WAF rejects some tag names outright, typically sitemap vandalism that
+contains HTML or script, with a 403 page or a managed challenge, while it serves
+every other article. Those responses look exactly like a client block, and a
+pending queue that contains only such entries would otherwise stop every run and
+withhold every release. Likewise, one article's data could break a parser that
+handles every other article.
+
+So when an article fails with a 403, a challenge, a confirmed challenge timeout
+or a schema/JSON error, the scraper scrapes a fixed control article (the site's
+own `ピクシブ百科事典` article) through the same requests and parsers. Only if
+the control succeeds is the failure treated as specific to that article: it is
+quarantined (`quarantine:article:<tag>` in `ScrapeProgress`, with the failing
+revision, time and reason), counted as `skipped`, and the run continues. A
+server cooldown (`Retry-After`) is never attributed to one article. If the
+control fails too, the original stop applies unchanged: an upstream pause for
+blocks, or a fatal error for parse failures.
+
+A quarantined article is retried as soon as its sitemap revision changes, and
+otherwise after seven days, so a misclassification cannot hide it indefinitely.
+A later successful scrape clears its quarantine. `IGNORED_WAF_TAGS` lists
+confirmed vandalism that is skipped without any request; it is an optimization
+and no longer required for runs to complete. While a browser challenge for one
+target URL is still on screen, the next request starts again from the homepage
+instead of waiting on that challenge.
 
 Retry/failure logs and smoke JSON now include a sanitized `request` diagnostic
 (the log field is named `diagnostic`): endpoint category (`article`,
@@ -181,10 +225,10 @@ and cleanup errors cannot be hidden by an empty queue.
 
 Release publication is restricted to the default branch. Manual runs
 additionally require explicit `publish_release=true`; scheduled default-branch
-runs retain the existing complete-or-clean-timed-partial release policy. The
-scrape job has read-only repository permissions; only the separately gated
-release job can write release assets. Full validation is not itself permission
-to publish.
+runs retain the complete-or-clean-timed-partial release policy, plus the
+stale-release fallback above. The scrape job has read-only repository
+permissions; only the separately gated release job can write release assets.
+Full validation is not itself permission to publish.
 
 A shared workflow concurrency group prevents candidate/default-branch full runs
 using this workflow version from overlapping and never cancels a running scrape.
